@@ -16,4 +16,9 @@ class MemoryLyricsCacheStore implements LyricsCacheStore {
   Future<void> write(String trackId, Map<String, dynamic> data) async {
     _data[trackId] = Map<String, dynamic>.from(data);
   }
+
+  @override
+  Future<void> delete(String trackId) async {
+    _data.remove(trackId);
+  }
 }

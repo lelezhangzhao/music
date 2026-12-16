@@ -52,4 +52,15 @@ class IoLyricsCacheStore implements LyricsCacheStore {
       // 本地缓存写入失败不影响在线歌词展示
     }
   }
+
+  @override
+  Future<void> delete(String trackId) async {
+    try {
+      final dir = await _ensureDirectory();
+      final file = File('${dir.path}/${_safeId(trackId)}.json');
+      if (await file.exists()) await file.delete();
+    } catch (_) {
+      // 删除缓存失败时忽略
+    }
+  }
 }

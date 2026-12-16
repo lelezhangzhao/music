@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../cache/audio_cache.dart';
 import '../models/models.dart';
 import '../models/track_filter.dart';
 import '../services/app_controller.dart';
@@ -23,10 +24,12 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final TextEditingController _searchCtrl = TextEditingController();
   final ScrollController _scrollCtrl = ScrollController();
   Timer? _debounce;
+  AudioCache? _watchedCache;
+  bool _storagePromptShown = false;
 
   List<Track> _tracks = <Track>[];
   TrackFilter _filter = TrackFilter();
@@ -49,6 +52,8 @@ class _HomePageState extends State<HomePage> {
     controller.addListener(_onExternalChange);
     controller.connection?.addListener(_onExternalChange);
     controller.player?.addListener(_onPlayerChange);
+    WidgetsBinding.instance.addObserver(this);
+    _bindAudioCache();
     _scrollCtrl.addListener(_onScroll);
     final saved = controller.loadSavedFilter();
     if (saved != null) {
@@ -67,13 +72,64 @@ class _HomePageState extends State<HomePage> {
     widget.controller.removeListener(_onExternalChange);
     widget.controller.connection?.removeListener(_onExternalChange);
     widget.controller.player?.removeListener(_onPlayerChange);
+    WidgetsBinding.instance.removeObserver(this);
+    _watchedCache?.removeListener(_onAudioCacheChange);
     _scrollCtrl.removeListener(_onScroll);
     _searchCtrl.dispose();
     _scrollCtrl.dispose();
     super.dispose();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 从系统授权页返回后重新检测缓存目录（内部存储/Music/yue）。
+    if (state == AppLifecycleState.resumed) {
+      widget.controller.audioCache?.reloadLocation();
+    }
+  }
+
+  void _bindAudioCache() {
+    final cache = widget.controller.audioCache;
+    if (identical(cache, _watchedCache)) return;
+    _watchedCache?.removeListener(_onAudioCacheChange);
+    _watchedCache = cache;
+    _watchedCache?.addListener(_onAudioCacheChange);
+    if (cache != null) _scheduleStoragePrompt();
+  }
+
+  void _onAudioCacheChange() {
+    if (!mounted) return;
+    setState(() {});
+    _scheduleStoragePrompt();
+  }
+
+  /// 启动时若缓存因缺少授权落在私有目录，提示一次并给出授权入口。
+  void _scheduleStoragePrompt() {
+    if (_storagePromptShown) return;
+    final cache = widget.controller.audioCache;
+    final stats = cache?.stats;
+    if (cache == null || stats == null || !stats.supported) return;
+    if (!stats.needsPermission) return;
+    _storagePromptShown = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text('缓存暂存应用私有目录，授权后可改存 内部存储/Music/yue'),
+          duration: const Duration(seconds: 8),
+          action: SnackBarAction(
+            label: '去授权',
+            onPressed: () {
+              cache.requestStorageAccess();
+            },
+          ),
+        ),
+      );
+    });
+  }
+
   void _onExternalChange() {
+    _bindAudioCache();
     if (mounted) setState(() {});
   }
 

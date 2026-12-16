@@ -18,11 +18,14 @@ import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.View
 import android.widget.RemoteViews
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.math.max
 
 /** Flutter 与桌面 4×1 小部件之间的桥：状态同步、事件转发与 RemoteViews 渲染。 */
@@ -32,24 +35,38 @@ object WidgetBridge {
     const val EXTRA_CONTROL = "widget_control"
     private const val PREFS_NAME = "music_widget_state"
     const val TAG = "MusicWidget"
+    private const val TICK_FAST_MS = 1000L
+    private const val TICK_SLOW_MS = 5000L
 
     private var appContext: Context? = null
     private var channel: MethodChannel? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var tickerDegraded = false
 
     @Volatile
     private var pendingControl: String? = null
+
+    private data class LyricCue(val timeMs: Long, val text: String)
 
     private data class WidgetState(
         val hasTrack: Boolean = false,
         val title: String = "本地曲库",
         val artist: String = "选择歌曲开始播放",
         val lyric: String = "",
+        val lyricSchedule: List<LyricCue> = emptyList(),
         val ext: String = "",
         val playing: Boolean = false,
         val positionMs: Long = 0L,
         val durationMs: Long = 0L,
+        val syncedAtMs: Long = 0L,
     )
+
+    private val tickRunnable = object : Runnable {
+        override fun run() {
+            val ctx = appContext ?: return
+            tick(ctx)
+        }
+    }
 
     private val coverPalettes = arrayOf(
         intArrayOf(0xFF3B2A6B.toInt(), 0xFF6D4BD8.toInt(), 0xFF8B5CF6.toInt()),
@@ -83,20 +100,25 @@ object WidgetBridge {
             }
         }
         channel = methodChannel
-        refreshAll(context.applicationContext)
+        tickerDegraded = false
+        val ctx = context.applicationContext
+        refreshAll(ctx)
+        updateTicker(ctx)
     }
 
     fun detach() {
         val ctx = appContext
         channel?.setMethodCallHandler(null)
         channel = null
+        tickerDegraded = false
         if (ctx != null) {
             try {
                 refreshAll(ctx)
             } catch (_: Exception) {
             }
+            // 引擎已退出：保留 applicationContext，让原生 ticker 降级为 5 秒慢刷新。
+            updateTicker(ctx)
         }
-        appContext = null
     }
 
     fun hasChannel(): Boolean = channel != null
@@ -159,12 +181,15 @@ object WidgetBridge {
             .putString("title", title)
             .putString("artist", args["artist"] as? String ?: "")
             .putString("lyric", lyric)
+            .putString("lyric_schedule", encodeSchedule(args["lyric_schedule"]))
             .putString("ext", args["ext"] as? String ?: "")
             .putBoolean("playing", playing)
             .putLong("position_ms", (args["position_ms"] as? Number)?.toLong() ?: 0L)
             .putLong("duration_ms", (args["duration_ms"] as? Number)?.toLong() ?: 0L)
+            .putLong("synced_at_ms", SystemClock.elapsedRealtime())
             .apply()
         refreshAll(context)
+        updateTicker(context)
     }
 
     private fun readState(context: Context): WidgetState {
@@ -174,18 +199,142 @@ object WidgetBridge {
             title = prefs.getString("title", null) ?: "本地曲库",
             artist = prefs.getString("artist", null) ?: "选择歌曲开始播放",
             lyric = prefs.getString("lyric", null) ?: "",
+            lyricSchedule = decodeSchedule(prefs.getString("lyric_schedule", null)),
             ext = prefs.getString("ext", null) ?: "",
             playing = prefs.getBoolean("playing", false),
             positionMs = prefs.getLong("position_ms", 0L),
             durationMs = prefs.getLong("duration_ms", 0L),
+            syncedAtMs = prefs.getLong("synced_at_ms", 0L),
         )
+    }
+
+    /** 在 Flutter 最后一次同步的基准上，用原生时钟推进播放位置与当前歌词句。 */
+    private fun currentState(context: Context): WidgetState {
+        val base = readState(context)
+        var position = base.positionMs
+        if (base.hasTrack && base.playing && base.syncedAtMs > 0L) {
+            val elapsed = (SystemClock.elapsedRealtime() - base.syncedAtMs).coerceAtLeast(0L)
+            position += elapsed
+            if (base.durationMs > 0L) position = position.coerceAtMost(base.durationMs)
+        }
+        val lyric = if (base.hasTrack) {
+            lyricAt(base.lyricSchedule, position) ?: base.lyric
+        } else {
+            base.lyric
+        }
+        if (position == base.positionMs && lyric == base.lyric) return base
+        return base.copy(positionMs = position, lyric = lyric)
+    }
+
+    private fun lyricAt(schedule: List<LyricCue>, positionMs: Long): String? {
+        if (schedule.isEmpty()) return null
+        var current = ""
+        for (cue in schedule) {
+            if (cue.timeMs <= positionMs) {
+                current = cue.text
+            } else {
+                break
+            }
+        }
+        return current
+    }
+
+    private fun encodeSchedule(raw: Any?): String {
+        if (raw !is List<*>) return "[]"
+        val array = JSONArray()
+        for (item in raw) {
+            if (item !is Map<*, *>) continue
+            val time = (item["t"] as? Number)?.toLong() ?: continue
+            val text = item["s"] as? String ?: continue
+            if (text.isEmpty()) continue
+            val obj = JSONObject()
+            obj.put("t", time)
+            obj.put("s", text)
+            array.put(obj)
+        }
+        return array.toString()
+    }
+
+    private fun decodeSchedule(raw: String?): List<LyricCue> {
+        if (raw.isNullOrEmpty()) return emptyList()
+        return try {
+            val array = JSONArray(raw)
+            val list = ArrayList<LyricCue>(array.length())
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val text = obj.optString("s", "")
+                if (text.isEmpty()) continue
+                list.add(LyricCue(obj.optLong("t", 0L), text))
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun tickerIntervalMs(): Long =
+        if (channel != null && !tickerDegraded) TICK_FAST_MS else TICK_SLOW_MS
+
+    /** 播放中启用原生 1 秒 ticker；无 Flutter 通道或异常时降级为 5 秒慢刷新。 */
+    private fun updateTicker(context: Context) {
+        val ctx = context.applicationContext
+        appContext = ctx
+        mainHandler.removeCallbacks(tickRunnable)
+        val base = readState(ctx)
+        if (!base.hasTrack || !base.playing) {
+            tickerDegraded = false
+            return
+        }
+        mainHandler.postDelayed(tickRunnable, tickerIntervalMs())
+    }
+
+    private fun stopTicker() {
+        mainHandler.removeCallbacks(tickRunnable)
+        tickerDegraded = false
+    }
+
+    private fun tick(context: Context) {
+        try {
+            val base = readState(context)
+            if (!base.hasTrack || !base.playing) {
+                stopTicker()
+                return
+            }
+            val state = currentState(context)
+            if (base.durationMs > 0L && state.positionMs >= base.durationMs) {
+                // 播放到末尾：原生侧收起播放态，等待 Flutter 下次同步校正。
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("playing", false)
+                    .putLong("position_ms", base.durationMs)
+                    .putLong("synced_at_ms", SystemClock.elapsedRealtime())
+                    .apply()
+                refreshAll(context)
+                stopTicker()
+                return
+            }
+            if (state.lyric != base.lyric) {
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("lyric", state.lyric)
+                    .apply()
+            }
+            refreshAll(context)
+            mainHandler.removeCallbacks(tickRunnable)
+            mainHandler.postDelayed(tickRunnable, tickerIntervalMs())
+        } catch (e: Exception) {
+            Log.w(TAG, "native ticker failed, degrade to slow refresh", e)
+            tickerDegraded = true
+            mainHandler.removeCallbacks(tickRunnable)
+            mainHandler.postDelayed(tickRunnable, TICK_SLOW_MS)
+        }
     }
 
     fun refreshAll(context: Context) {
         val manager = AppWidgetManager.getInstance(context) ?: return
         val ids = manager.getAppWidgetIds(ComponentName(context, MusicWidgetProvider::class.java))
         if (ids == null || ids.isEmpty()) return
-        val state = readState(context)
+        val state = currentState(context)
         for (id in ids) {
             val options = manager.getAppWidgetOptions(id)
             manager.updateAppWidget(id, buildViews(context, options, state))

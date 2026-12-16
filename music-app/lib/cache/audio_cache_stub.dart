@@ -34,4 +34,10 @@ class StubAudioCache extends AudioCache {
 
   @override
   Future<void> clear() async {}
+
+  @override
+  Future<bool> requestStorageAccess() async => false;
+
+  @override
+  Future<void> reloadLocation() async {}
 }

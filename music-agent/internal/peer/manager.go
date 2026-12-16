@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -302,14 +303,15 @@ func (m *Manager) handleOffer(ws *websocket.Conn, sessionID, offerSDP string) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ps := &peerSession{
-		id:        sessionID,
-		manager:   m,
-		pc:        pc,
-		ctx:       ctx,
-		cancel:    cancel,
-		lowSignal: make(chan struct{}, 1),
-		closed:    make(chan struct{}),
-		streams:   map[uint32]context.CancelFunc{},
+		id:          sessionID,
+		manager:     m,
+		pc:          pc,
+		ctx:         ctx,
+		cancel:      cancel,
+		lowSignal:   make(chan struct{}, 1),
+		closed:      make(chan struct{}),
+		streams:     map[uint32]context.CancelFunc{},
+		pendingReqs: map[uint32]*pendingRequest{},
 	}
 
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
@@ -436,7 +438,18 @@ type peerSession struct {
 	sendMu    sync.Mutex
 	streamsMu sync.Mutex
 	streams   map[uint32]context.CancelFunc
+
+	reqMu       sync.Mutex
+	pendingReqs map[uint32]*pendingRequest
 }
+
+type pendingRequest struct {
+	msg      tunnel.Message
+	body     bytes.Buffer
+	overflow bool
+}
+
+const maxRequestBody = 1024 * 1024
 
 func (ps *peerSession) attachDataChannel(dc *webrtc.DataChannel) {
 	ps.dcMu.Lock()
@@ -471,6 +484,9 @@ func (ps *peerSession) close() {
 	ps.closeOnce.Do(func() {
 		ps.cancel()
 		close(ps.closed)
+		ps.reqMu.Lock()
+		ps.pendingReqs = map[uint32]*pendingRequest{}
+		ps.reqMu.Unlock()
 		ps.streamsMu.Lock()
 		for _, c := range ps.streams {
 			c()
@@ -545,6 +561,7 @@ func (ps *peerSession) sendData(stream uint32, payload []byte) error {
 
 func (ps *peerSession) handleMessage(msg webrtc.DataChannelMessage) {
 	if !msg.IsString {
+		ps.handleBodyFrame(msg.Data)
 		return
 	}
 	var req tunnel.Message
@@ -557,8 +574,27 @@ func (ps *peerSession) handleMessage(msg webrtc.DataChannelMessage) {
 		if req.Stream == 0 {
 			return
 		}
-		ps.startStream(req)
+		if req.HasBody {
+			ps.reqMu.Lock()
+			ps.pendingReqs[req.Stream] = &pendingRequest{msg: req}
+			ps.reqMu.Unlock()
+			return
+		}
+		ps.startStream(req, nil, false)
+	case "req_end":
+		ps.reqMu.Lock()
+		pending := ps.pendingReqs[req.Stream]
+		delete(ps.pendingReqs, req.Stream)
+		ps.reqMu.Unlock()
+		if pending == nil {
+			return
+		}
+		body := append([]byte(nil), pending.body.Bytes()...)
+		ps.startStream(pending.msg, body, pending.overflow)
 	case "cancel":
+		ps.reqMu.Lock()
+		delete(ps.pendingReqs, req.Stream)
+		ps.reqMu.Unlock()
 		ps.streamsMu.Lock()
 		if cancel, ok := ps.streams[req.Stream]; ok {
 			cancel()
@@ -572,7 +608,24 @@ func (ps *peerSession) handleMessage(msg webrtc.DataChannelMessage) {
 	}
 }
 
-func (ps *peerSession) startStream(req tunnel.Message) {
+func (ps *peerSession) handleBodyFrame(data []byte) {
+	stream, frameType, payload, err := tunnel.DecodeBinary(data)
+	if err != nil || frameType != tunnel.FrameData {
+		return
+	}
+	ps.reqMu.Lock()
+	pending := ps.pendingReqs[stream]
+	if pending != nil {
+		if pending.body.Len()+len(payload) > maxRequestBody {
+			pending.overflow = true
+		} else {
+			_, _ = pending.body.Write(payload)
+		}
+	}
+	ps.reqMu.Unlock()
+}
+
+func (ps *peerSession) startStream(req tunnel.Message, body []byte, bodyOverflow bool) {
 	ctx, cancel := context.WithCancel(ps.ctx)
 	ps.streamsMu.Lock()
 	if old, ok := ps.streams[req.Stream]; ok {
@@ -596,16 +649,42 @@ func (ps *peerSession) startStream(req tunnel.Message) {
 		if method == "" {
 			method = http.MethodGet
 		}
-		if !strings.HasPrefix(req.Path, "/stream/") || (method != http.MethodGet && method != http.MethodHead) {
+		allowed := false
+		switch {
+		case strings.HasPrefix(req.Path, "/stream/"):
+			allowed = method == http.MethodGet || method == http.MethodHead
+		case strings.HasPrefix(req.Path, "/lyrics/"):
+			allowed = method == http.MethodGet || method == http.MethodHead ||
+				method == http.MethodPut || method == http.MethodPost || method == http.MethodDelete
+		}
+		if !allowed {
 			w := newTunnelWriter(ps, req.Stream)
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
-		r, err := http.NewRequestWithContext(ctx, method, req.Path, nil)
+		if bodyOverflow {
+			w := newTunnelWriter(ps, req.Stream)
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		var bodyReader *bytes.Reader
+		if len(body) > 0 {
+			bodyReader = bytes.NewReader(body)
+		}
+		var r *http.Request
+		var err error
+		if bodyReader != nil {
+			r, err = http.NewRequestWithContext(ctx, method, req.Path, bodyReader)
+		} else {
+			r, err = http.NewRequestWithContext(ctx, method, req.Path, nil)
+		}
 		if err != nil {
 			w := newTunnelWriter(ps, req.Stream)
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
+		}
+		if bodyReader != nil {
+			r.ContentLength = int64(len(body))
 		}
 		for k, v := range req.Headers {
 			r.Header.Set(k, v)

@@ -43,7 +43,7 @@ class CacheSheet extends StatefulWidget {
   State<CacheSheet> createState() => _CacheSheetState();
 }
 
-class _CacheSheetState extends State<CacheSheet> {
+class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
   static const int _minGb = 1;
   static const int _maxGb = 200;
   static const List<int> _presets = [10, 20, 50, 100, 200];
@@ -51,6 +51,26 @@ class _CacheSheetState extends State<CacheSheet> {
   double _draftGb = 50;
   bool _userEditing = false;
   bool _applying = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 从系统授权页返回后重新检测缓存目录（内部存储/Music/yue）。
+    if (state == AppLifecycleState.resumed) {
+      widget.controller.audioCache?.reloadLocation();
+    }
+  }
 
   Future<void> _applyLimit(int gb) async {
     final cache = widget.controller.audioCache;
@@ -224,6 +244,8 @@ class _CacheSheetState extends State<CacheSheet> {
               ],
             ),
           ),
+          const SizedBox(height: 12),
+          _buildLocationCard(stats, cache),
           const SizedBox(height: 18),
           Row(
             children: [
@@ -317,6 +339,90 @@ class _CacheSheetState extends State<CacheSheet> {
               label: const Text('清空全部缓存'),
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLocationCard(CacheStats stats, AudioCache cache) {
+    final badge = stats.external ? '内部存储 / Music/yue' : '应用私有目录';
+    final badgeColor = stats.external ? AppColors.success : AppColors.warning;
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.surfaceHigh,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.folder_outlined,
+                  size: 18, color: AppColors.accent),
+              const SizedBox(width: 8),
+              const Text(
+                '缓存目录',
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.textPrimary,
+                ),
+              ),
+              const Spacer(),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: badgeColor.withOpacity(0.14),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  badge,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: badgeColor,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            stats.rootPath.isEmpty ? '—' : stats.rootPath,
+            style: const TextStyle(
+              fontSize: 11.5,
+              height: 1.4,
+              color: AppColors.textSecondary,
+            ),
+          ),
+          if (stats.needsPermission) ...[
+            const SizedBox(height: 10),
+            const Text(
+              '未获得「所有文件访问」权限，缓存暂存在应用私有目录。授权后将自动切换到 内部存储/Music/yue。',
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.4,
+                color: AppColors.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: () => cache.requestStorageAccess(),
+                icon: const Icon(Icons.folder_shared_rounded, size: 17),
+                label: const Text('前往授权'),
+                style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );

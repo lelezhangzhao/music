@@ -18,6 +18,8 @@ type Config struct {
 	DBPath           string `yaml:"db_path"`
 	HeartbeatSec     int    `yaml:"heartbeat_sec"`
 	ProbeIntervalSec int    `yaml:"probe_interval_sec"`
+	// LyricsFetchIntervalMs is the minimum pacing between lrclib.net requests.
+	LyricsFetchIntervalMs int `yaml:"lyrics_fetch_interval_ms"`
 }
 
 func Load(path string) (*Config, error) {
@@ -46,6 +48,9 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.ProbeIntervalSec <= 0 {
 		cfg.ProbeIntervalSec = 300
+	}
+	if cfg.LyricsFetchIntervalMs <= 0 {
+		cfg.LyricsFetchIntervalMs = 500
 	}
 	if cfg.AgentID == "" {
 		return nil, fmt.Errorf("config: agent_id is required")

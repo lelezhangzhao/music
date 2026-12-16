@@ -15,6 +15,7 @@ import (
 	"music-agent/internal/config"
 	"music-agent/internal/control"
 	"music-agent/internal/library"
+	"music-agent/internal/lyrics"
 	"music-agent/internal/model"
 	"music-agent/internal/peer"
 	"music-agent/internal/stream"
@@ -62,9 +63,17 @@ func main() {
 	syncer.markFull()
 	go syncer.run(ctx)
 
+	lyricsService := lyrics.NewService(
+		lib,
+		lyrics.NewStore(lib.DB()),
+		lyrics.NewLRCLIBProvider(time.Duration(cfg.LyricsFetchIntervalMs)*time.Millisecond),
+	)
+	go lyricsService.Run(ctx)
+
 	streamHandler := stream.New(lib)
 	mux := http.NewServeMux()
 	mux.Handle("/stream/", streamHandler)
+	mux.Handle("/lyrics/", lyrics.NewHandler(lyricsService))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
@@ -85,7 +94,7 @@ func main() {
 		log.Printf("watch library failed: %v", err)
 	}
 
-	pm := peer.NewManager(ctrl, streamHandler, lib.Version)
+	pm := peer.NewManager(ctrl, mux, lib.Version)
 	go pm.Run(ctx)
 
 	log.Printf("music-agent started: agent_id=%s library=%s tracks=%d", cfg.AgentID, cfg.LibraryDir, lib.Count())

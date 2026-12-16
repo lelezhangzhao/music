@@ -48,8 +48,9 @@ class TunnelStreamState {
 /// 在 WebRTC DataChannel 上复用多路 HTTP 流的客户端。
 ///
 /// 协议与 music-agent 对齐：
-/// - 请求/响应头为文本 JSON：`req` / `resp` / `end` / `error` / `cancel`
+/// - 请求/响应头为文本 JSON：`req` / `req_end` / `resp` / `end` / `error` / `cancel`
 /// - 数据为二进制帧：`[stream_id uint32 BE][0x01][payload]`，每帧最大 16KB
+/// - 带请求体的 `req` 置 `has_body=true`，随后在同流发送二进制帧，并以 `req_end` 收尾
 class TunnelClient {
   RTCDataChannel? _dc;
   final Map<int, TunnelStreamState> _streams = <int, TunnelStreamState>{};
@@ -67,6 +68,7 @@ class TunnelClient {
     String method,
     String path, {
     Map<String, String>? headers,
+    Uint8List? body,
   }) {
     final dc = _dc;
     if (_closed || dc == null) {
@@ -78,23 +80,72 @@ class TunnelClient {
     }
     final state = TunnelStreamState(id);
     _streams[id] = state;
+    final hasBody = body != null;
     final payload = <String, dynamic>{
       'type': 'req',
       'stream': id,
       'method': method,
       'path': path,
       if (headers != null && headers.isNotEmpty) 'headers': headers,
+      if (hasBody) 'has_body': true,
     };
-    dc.send(RTCDataChannelMessage(jsonEncode(payload))).catchError((Object e) {
-      _streams.remove(id);
-      if (!state.head.isCompleted) {
-        state.head.completeError(TunnelException('发送隧道请求失败: $e'));
-      }
-      if (!state.controller.isClosed) {
-        state.controller.close();
-      }
-    });
+    final requestText = jsonEncode(payload);
+    if (hasBody) {
+      unawaited(_sendRequestWithBody(dc, id, requestText, body));
+    } else {
+      dc.send(RTCDataChannelMessage(requestText)).catchError((Object e) {
+        _failStream(id, '发送隧道请求失败: $e');
+      });
+    }
     return state.head.future;
+  }
+
+  Future<void> _sendRequestWithBody(
+    RTCDataChannel dc,
+    int id,
+    String requestText,
+    Uint8List body,
+  ) async {
+    try {
+      await dc.send(RTCDataChannelMessage(requestText));
+      for (var offset = 0; offset < body.length; offset += TunnelProtocol.maxChunk) {
+        final end = offset + TunnelProtocol.maxChunk;
+        final chunk = end >= body.length
+            ? Uint8List.sublistView(body, offset)
+            : Uint8List.sublistView(body, offset, end);
+        final frame = TunnelProtocol.encodeData(id, chunk);
+        await dc.send(RTCDataChannelMessage.fromBinary(frame));
+      }
+      await dc.send(RTCDataChannelMessage(
+        jsonEncode({'type': 'req_end', 'stream': id}),
+      ));
+    } catch (e) {
+      if (!_streams.containsKey(id)) return;
+      _failStream(id, '发送请求体失败: $e');
+      if (!_closed) {
+        try {
+          await dc.send(RTCDataChannelMessage(
+            jsonEncode({'type': 'cancel', 'stream': id}),
+          ));
+        } catch (_) {
+          // 连接可能已断开，忽略取消失败。
+        }
+      }
+    }
+  }
+
+  void _failStream(int streamId, String message) {
+    final state = _streams.remove(streamId);
+    if (state == null) return;
+    final error = TunnelException(message);
+    if (!state.head.isCompleted) {
+      state.head.completeError(error);
+    } else if (!state.controller.isClosed) {
+      state.controller.addError(error);
+    }
+    if (!state.controller.isClosed) {
+      state.controller.close();
+    }
   }
 
   void _cancelStream(int streamId) {

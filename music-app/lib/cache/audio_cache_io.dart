@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -13,6 +14,10 @@ import 'audio_cache_base.dart';
 
 const String _limitPrefsKey = 'audio_cache_limit_bytes';
 const int _indexVersion = 1;
+
+/// 与原生 StorageBridge 交互：公共缓存目录（内部存储/Music/yue）与授权状态。
+const MethodChannel _storageChannel =
+    MethodChannel('com.localmusic.music_app/storage');
 
 /// 通过设置界面修改上限时的最低值，避免把缓存压到几乎不可用。
 const int _minLimitBytes = 256 * 1024 * 1024;
@@ -26,7 +31,8 @@ AudioCache createAudioCache() {
 
 /// 原生端本地音频缓存：
 ///
-/// - 目录：`<应用支持目录>/audio_cache/`，文件放在 `files/<trackId>.<ext>`，
+/// - 目录：Android 优先 `内部存储/Music/yue/`（需「所有文件访问」权限），
+///   未授权时回退 `<应用支持目录>/audio_cache/`；文件放在 `files/<trackId>.<ext>`，
 ///   索引与播放统计落在 `index.json`；
 /// - 播放时后台经 P2P 隧道把整首拉下来写入临时 `.part`，校验完整后原子转正；
 /// - `/stream/{id}` 命中缓存时由 [tryServe] 直接提供 HTTP Range 响应；
@@ -42,12 +48,17 @@ class IoAudioCache extends AudioCache {
   final Directory? _injectedDir;
   final int? _injectedLimit;
 
+  Directory? _supportDir;
+  Directory? _rootDir;
   Directory? _filesDir;
   File? _indexFile;
   SharedPreferences? _prefs;
   bool _supported = false;
   bool _initializing = false;
   bool _disposed = false;
+  bool _external = false;
+  bool _needsPermission = false;
+  Future<void>? _reloadFuture;
   final Completer<void> _readyCompleter = Completer<void>();
 
   int _limitBytes = defaultCacheLimitBytes;
@@ -75,6 +86,9 @@ class IoAudioCache extends AudioCache {
         limitBytes: _limitBytes,
         entryCount: _entries.length,
         supported: _supported,
+        rootPath: _rootDir?.path ?? '',
+        external: _external,
+        needsPermission: _needsPermission,
       );
 
   /// 初始化：读取索引、校正文件、执行一次超限清理。
@@ -85,7 +99,7 @@ class IoAudioCache extends AudioCache {
     }
     _initializing = true;
     try {
-      final supportDir = _injectedDir ?? await getApplicationSupportDirectory();
+      _supportDir = _injectedDir ?? await getApplicationSupportDirectory();
       try {
         _prefs = await SharedPreferences.getInstance();
       } catch (_) {
@@ -97,30 +111,166 @@ class IoAudioCache extends AudioCache {
         _limitBytes = _prefs?.getInt(_limitPrefsKey) ?? defaultCacheLimitBytes;
         if (_limitBytes < _minLimitBytes) _limitBytes = _minLimitBytes;
       }
-
-      final root = Directory('${supportDir.path}/audio_cache');
-      final filesDir = Directory('${root.path}/files');
-      await filesDir.create(recursive: true);
-      _filesDir = filesDir;
-      _indexFile = File('${root.path}/index.json');
-      _supported = true;
-
-      await _loadIndex();
-      await _reconcile();
-      await _enforceInternal();
+      await _setupLocation(initial: true);
       debugPrint('audio cache initialized supported=$_supported '
-          'root=${root.path} limit=$_limitBytes '
+          'root=${_rootDir?.path ?? ''} external=$_external '
+          'needsPermission=$_needsPermission limit=$_limitBytes '
           'entries=${_entries.length} used=$_usedBytes');
     } catch (e) {
       debugPrint('audio cache init failed: $e');
       _supported = false;
       _filesDir = null;
       _indexFile = null;
+      _rootDir = null;
     } finally {
       _initializing = false;
       if (!_readyCompleter.isCompleted) _readyCompleter.complete();
       _notify();
     }
+  }
+
+  Future<_StorageInfo> _queryStorage() async {
+    try {
+      final res = await _storageChannel
+          .invokeMapMethod<String, dynamic>('getCacheDirInfo');
+      if (res == null) return const _StorageInfo();
+      return _StorageInfo(
+        publicPath: (res['public_path'] as String?) ?? '',
+        granted: res['granted'] == true,
+      );
+    } catch (_) {
+      return const _StorageInfo();
+    }
+  }
+
+  /// 选择并初始化缓存目录：优先「内部存储/Music/yue」（需所有文件访问权限），
+  /// 未授权或不可写时回退到应用私有目录。
+  Future<void> _setupLocation({required bool initial}) async {
+    final supportDir = _supportDir;
+    if (supportDir == null) return;
+    final oldRootPath = _rootDir?.path;
+
+    var external = false;
+    var needsPermission = false;
+    var publicPath = '';
+    if (_injectedDir == null && Platform.isAndroid) {
+      final info = await _queryStorage();
+      publicPath = info.publicPath;
+      if (publicPath.isNotEmpty && info.granted) {
+        external = true;
+      } else if (publicPath.isNotEmpty) {
+        needsPermission = true;
+      }
+    }
+
+    var rootPath = external ? publicPath : '${supportDir.path}/audio_cache';
+    if (!initial && _supported && rootPath == oldRootPath) {
+      _external = external;
+      _needsPermission = needsPermission;
+      _notify();
+      return;
+    }
+    if (!initial && _supported) {
+      // 切换目录：丢弃队列并清空旧目录的内存索引。
+      _epoch++;
+      _queue.clear();
+      _providers.clear();
+      _scheduled.clear();
+      _entries.clear();
+      _usedBytes = 0;
+    }
+
+    late Directory root;
+    late Directory filesDir;
+    try {
+      root = Directory(rootPath);
+      filesDir = Directory('${root.path}/files');
+      await filesDir.create(recursive: true);
+    } catch (e) {
+      if (!external) rethrow;
+      debugPrint('audio cache external dir unavailable ($rootPath): $e');
+      external = false;
+      needsPermission = true;
+      rootPath = '${supportDir.path}/audio_cache';
+      root = Directory(rootPath);
+      filesDir = Directory('${root.path}/files');
+      await filesDir.create(recursive: true);
+    }
+    _rootDir = root;
+    _filesDir = filesDir;
+    _indexFile = File('${root.path}/index.json');
+    _external = external;
+    _needsPermission = needsPermission;
+    _supported = true;
+
+    await _loadIndex();
+    await _reconcile();
+    await _enforceInternal();
+    if (!initial &&
+        oldRootPath != null &&
+        oldRootPath != rootPath &&
+        oldRootPath != publicPath) {
+      await _cleanupOldRoot(oldRootPath);
+    }
+  }
+
+  /// 目录切换成功后清理旧的私有缓存（仅限应用自己的 audio_cache）。
+  Future<void> _cleanupOldRoot(String oldRootPath) async {
+    try {
+      final oldFiles = Directory('$oldRootPath/files');
+      if (await oldFiles.exists()) {
+        await for (final entity in oldFiles.list()) {
+          if (entity is! File) continue;
+          try {
+            await entity.delete();
+          } catch (_) {}
+        }
+      }
+      final oldIndex = File('$oldRootPath/index.json');
+      if (await oldIndex.exists()) {
+        try {
+          await oldIndex.delete();
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  @override
+  Future<bool> requestStorageAccess() async {
+    if (_injectedDir != null || !Platform.isAndroid) return false;
+    try {
+      final ok = await _storageChannel.invokeMethod<bool>('requestAccess');
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<void> reloadLocation() {
+    final existing = _reloadFuture;
+    if (existing != null) return existing;
+    final future = _reloadLocationInternal().whenComplete(() {
+      _reloadFuture = null;
+    });
+    _reloadFuture = future;
+    return future;
+  }
+
+  Future<void> _reloadLocationInternal() async {
+    await _readyCompleter.future;
+    if (_disposed || _injectedDir != null || !Platform.isAndroid) return;
+    if (_supportDir == null) return;
+    try {
+      await _setupLocation(initial: false);
+      debugPrint('audio cache location reloaded '
+          'root=${_rootDir?.path ?? ''} external=$_external '
+          'needsPermission=$_needsPermission '
+          'entries=${_entries.length} used=$_usedBytes');
+    } catch (e) {
+      debugPrint('audio cache reload location failed: $e');
+    }
+    _notify();
   }
 
   // ---------------------------------------------------------------------------
@@ -701,4 +851,11 @@ class _RangeSpec {
   final int start;
   final int end;
   final bool partial;
+}
+
+class _StorageInfo {
+  const _StorageInfo({this.publicPath = '', this.granted = false});
+
+  final String publicPath;
+  final bool granted;
 }

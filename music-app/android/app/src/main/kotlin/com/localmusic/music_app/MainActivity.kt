@@ -24,6 +24,10 @@ class MainActivity : FlutterActivity() {
             flutterEngine.dartExecutor.binaryMessenger,
             initialWidgetControl,
         )
+        StorageBridge.attach(
+            applicationContext,
+            flutterEngine.dartExecutor.binaryMessenger,
+        )
         initialWidgetControl = null
     }
 
@@ -39,6 +43,7 @@ class MainActivity : FlutterActivity() {
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         WidgetBridge.detach()
+        StorageBridge.detach()
         super.cleanUpFlutterEngine(flutterEngine)
     }
 }

@@ -5,4 +5,7 @@ abstract class LyricsCacheStore {
 
   /// 写入某首歌的歌词记录（应尽量原子写入）。
   Future<void> write(String trackId, Map<String, dynamic> data);
+
+  /// 删除某首歌的本地歌词缓存，不存在时静默忽略。
+  Future<void> delete(String trackId);
 }

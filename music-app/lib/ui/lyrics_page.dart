@@ -164,6 +164,79 @@ class _LyricsPageState extends State<LyricsPage> {
     }
   }
 
+  Future<void> _showImportDialog() async {
+    final controller = TextEditingController();
+    final text = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('导入歌词'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: TextField(
+            controller: controller,
+            minLines: 6,
+            maxLines: 10,
+            style: const TextStyle(
+              fontSize: 13.5,
+              height: 1.4,
+              color: AppColors.textPrimary,
+            ),
+            decoration: const InputDecoration(
+              hintText: '粘贴 LRC（带 [mm:ss.xx] 时间轴）或纯文本歌词，保存后将覆盖自动匹配结果',
+              border: OutlineInputBorder(),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(controller.text),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (!mounted || text == null) return;
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('歌词内容为空')),
+      );
+      return;
+    }
+    try {
+      await widget.lyrics.importManual(trimmed);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('歌词已导入')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('导入失败：$e')),
+      );
+    }
+  }
+
+  Future<void> _rematch() async {
+    await widget.lyrics.rematch();
+    if (!mounted) return;
+    final failed = widget.lyrics.status == LyricsStatus.error;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          failed
+              ? '重新匹配失败：${widget.lyrics.error ?? '请稍后重试'}'
+              : '已重新匹配歌词',
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final player = widget.player;
@@ -236,7 +309,42 @@ class _LyricsPageState extends State<LyricsPage> {
                   ],
                 ),
               ),
-              const SizedBox(width: 48),
+              PopupMenuButton<String>(
+                tooltip: '歌词选项',
+                icon: const Icon(
+                  Icons.more_vert_rounded,
+                  color: AppColors.textPrimary,
+                ),
+                onSelected: (value) {
+                  if (value == 'import') {
+                    unawaited(_showImportDialog());
+                  } else if (value == 'rematch') {
+                    unawaited(_rematch());
+                  }
+                },
+                itemBuilder: (context) => const [
+                  PopupMenuItem(
+                    value: 'import',
+                    child: Row(
+                      children: [
+                        Icon(Icons.edit_note_rounded, size: 18),
+                        SizedBox(width: 8),
+                        Text('导入歌词'),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'rematch',
+                    child: Row(
+                      children: [
+                        Icon(Icons.refresh_rounded, size: 18),
+                        SizedBox(width: 8),
+                        Text('重新匹配'),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             ],
           ),
         );
@@ -257,7 +365,7 @@ class _LyricsPageState extends State<LyricsPage> {
         return const _LyricsMessage(
           loading: true,
           title: '正在匹配歌词…',
-          subtitle: '歌词来源 LRCLIB',
+          subtitle: '由本地代理匹配曲库、内嵌歌词与 LRCLIB',
         );
       case LyricsStatus.error:
         return _LyricsMessage(
@@ -271,7 +379,7 @@ class _LyricsPageState extends State<LyricsPage> {
         return _LyricsMessage(
           icon: Icons.lyrics_outlined,
           title: '暂未找到这首歌的歌词',
-          subtitle: '歌词来源 LRCLIB，可稍后重试',
+          subtitle: '本地代理会继续自动匹配，也可右上角手动导入',
           actionLabel: '重试',
           onAction: () => unawaited(lyrics.retry()),
         );

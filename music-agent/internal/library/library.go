@@ -46,7 +46,21 @@ CREATE TABLE IF NOT EXISTS tracks (
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL DEFAULT ''
-);`
+);
+CREATE TABLE IF NOT EXISTS lyrics (
+	track_id TEXT PRIMARY KEY,
+	status TEXT NOT NULL DEFAULT '',
+	source TEXT NOT NULL DEFAULT '',
+	synced INTEGER NOT NULL DEFAULT 0,
+	lines TEXT NOT NULL DEFAULT '',
+	matched_title TEXT NOT NULL DEFAULT '',
+	matched_artist TEXT NOT NULL DEFAULT '',
+	version INTEGER NOT NULL DEFAULT 1,
+	updated_at INTEGER NOT NULL DEFAULT 0,
+	checked_at INTEGER NOT NULL DEFAULT 0,
+	last_error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_lyrics_status ON lyrics(status);`
 
 var supportedExt = map[string]bool{
 	"mp3": true, "flac": true, "wav": true, "aac": true, "m4a": true, "ogg": true,
@@ -406,6 +420,9 @@ func (l *Library) persist(res ScanResult, newRels map[string]string) error {
 		if _, err := tx.Exec(`DELETE FROM tracks WHERE id = ?`, id); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(`DELETE FROM lyrics WHERE track_id = ?`, id); err != nil {
+			return err
+		}
 	}
 	if len(res.Added)+len(res.Updated) > 0 {
 		stmt, err := tx.Prepare(`INSERT INTO tracks
@@ -446,6 +463,21 @@ func (l *Library) persist(res ScanResult, newRels map[string]string) error {
 }
 
 func (l *Library) Version() int64 { return l.version.Load() }
+
+// DB exposes the underlying SQLite connection for companion stores such as lyrics.
+func (l *Library) DB() *sql.DB { return l.db }
+
+// Track returns a copy of the track metadata for id.
+func (l *Library) Track(id string) (*model.Track, bool) {
+	l.mu.RLock()
+	t, ok := l.tracks[id]
+	l.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	copy := t
+	return &copy, true
+}
 
 func (l *Library) Count() int {
 	l.mu.RLock()

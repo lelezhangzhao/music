@@ -8,17 +8,21 @@ import (
 // DataChannel messages use two kinds of frames:
 //   - Text JSON messages (Message) for request/response headers and control.
 //   - Binary data frames: [stream_id uint32 BE][frame_type byte][payload].
+//
+// Request bodies ride client→agent binary frames (type FrameData) on the same
+// stream id, followed by a text {"type":"req_end","stream":id} message.
 const (
 	FrameData byte = 0x01
 	MaxChunk       = 16 * 1024
 )
 
 type Message struct {
-	Type    string            `json:"type"` // req, resp, end, error, cancel
+	Type    string            `json:"type"` // req, req_end, resp, end, error, cancel
 	Stream  uint32            `json:"stream"`
 	Method  string            `json:"method,omitempty"`
 	Path    string            `json:"path,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
+	HasBody bool              `json:"has_body,omitempty"` // request body follows in binary frames, terminated by req_end
 	Status  int               `json:"status,omitempty"`
 	Message string            `json:"message,omitempty"`
 }

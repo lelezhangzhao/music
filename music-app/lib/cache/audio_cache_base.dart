@@ -95,12 +95,24 @@ class CacheStats {
     required this.limitBytes,
     required this.entryCount,
     required this.supported,
+    this.rootPath = '',
+    this.external = false,
+    this.needsPermission = false,
   });
 
   final int usedBytes;
   final int limitBytes;
   final int entryCount;
   final bool supported;
+
+  /// 当前实际使用的缓存根目录（Android 正常为内部存储/Music/yue）。
+  final String rootPath;
+
+  /// 是否正使用公共目录（内部存储/Music/yue）。
+  final bool external;
+
+  /// 是否因缺少「所有文件访问」权限而暂存应用私有目录，可引导用户授权。
+  final bool needsPermission;
 }
 
 /// 本地音频缓存抽象。
@@ -130,4 +142,10 @@ abstract class AudioCache extends ChangeNotifier {
 
   /// 删除全部缓存文件（保留播放统计）。
   Future<void> clear();
+
+  /// 发起存储授权引导（Android 打开「所有文件访问」设置页）；返回是否成功打开。
+  Future<bool> requestStorageAccess();
+
+  /// 重新检测存储权限与缓存目录（授权返回后调用），必要时切换目录。
+  Future<void> reloadLocation();
 }

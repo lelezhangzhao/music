@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../cache/audio_cache.dart';
 import '../lyrics/lyrics_repository.dart';
+import '../lyrics/lyrics_transport.dart';
 import '../models/models.dart';
 import '../stream/stream_proxy.dart';
 import 'api_client.dart';
@@ -40,9 +41,8 @@ class AppController extends ChangeNotifier {
 
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
-    // 本地音频缓存与歌词缓存跨账号共享（设备级），只创建一次
+    // 本地音频缓存与歌词二级缓存跨账号共享（设备级），只创建一次
     audioCache ??= createAudioCache();
-    lyricsRepository ??= LyricsRepository();
     final savedServer = _prefs?.getString('server_url');
     final savedToken = _prefs?.getString('token');
     final savedUser = _prefs?.getString('username');
@@ -117,11 +117,15 @@ class AppController extends ChangeNotifier {
       proxyReady: proxyReady,
       cache: audioCache,
     );
+    final lyricsRepo = LyricsRepository(
+      transport: TunnelLyricsTransport(manager.ensureTunnel),
+    );
     final lyricsController = LyricsController(
       player: playerController,
-      repository: lyricsRepository ??= LyricsRepository(),
+      repository: lyricsRepo,
     );
 
+    lyricsRepository = lyricsRepo;
     connection = manager;
     proxy = streamProxy;
     player = playerController;
@@ -194,6 +198,10 @@ class AppController extends ChangeNotifier {
     lyrics = null;
     oldLyrics?.dispose();
 
+    final oldLyricsRepo = lyricsRepository;
+    lyricsRepository = null;
+    oldLyricsRepo?.dispose();
+
     final oldPlayer = player;
     player = null;
     oldPlayer?.dispose();
@@ -221,7 +229,6 @@ class AppController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _disposeSession();
-    lyricsRepository?.dispose();
     super.dispose();
   }
 }
