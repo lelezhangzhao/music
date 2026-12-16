@@ -152,6 +152,24 @@ class ApiClient {
     );
   }
 
+  /// 分批翻页拉取当前账号可见的全部曲目（服务端单页上限 500）。
+  Future<List<Track>> allTracks({int pageSize = 500}) async {
+    final size = pageSize.clamp(1, 500);
+    final all = <Track>[];
+    var offset = 0;
+    while (true) {
+      final page = await tracks(limit: size, offset: offset);
+      all.addAll(page.tracks);
+      if (page.tracks.isEmpty) break;
+      offset += page.tracks.length;
+      if (page.total > 0 && offset >= page.total) break;
+      final effectiveLimit = page.limit > 0 ? page.limit : size;
+      if (page.tracks.length < effectiveLimit) break;
+      if (offset > 200000) break;
+    }
+    return all;
+  }
+
   Future<Facets> facets({
     Map<String, dynamic> filterQuery = const {},
     String agentId = '',

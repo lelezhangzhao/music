@@ -14,5 +14,8 @@ class _UnsupportedStreamProxy implements StreamProxy {
   String streamUrl(String trackId) => '/stream/$trackId';
 
   @override
+  String get baseUrl => '';
+
+  @override
   Future<void> stop() async {}
 }

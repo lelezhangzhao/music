@@ -32,10 +32,11 @@ AudioCache createAudioCache() {
 /// 原生端本地音频缓存：
 ///
 /// - 目录：Android 优先 `内部存储/Music/yue/`（需「所有文件访问」权限），
-///   未授权时回退 `<应用支持目录>/audio_cache/`；文件放在 `files/<trackId>.<ext>`，
-///   索引与播放统计落在 `index.json`；
+///   未授权时回退 `<应用支持目录>/audio_cache/`；文件按「歌手 - 歌名.ext」
+///   命名（重名追加序号），索引与播放统计落在 `index.json`；
 /// - 播放时后台经 P2P 隧道把整首拉下来写入临时 `.part`，校验完整后原子转正；
 /// - `/stream/{id}` 命中缓存时由 [tryServe] 直接提供 HTTP Range 响应；
+/// - 公共目录下的缓存文件会通知系统媒体库扫描，便于 Poweramp 等播放器收录；
 /// - 超过上限时按「播放次数最少 → 最久未播放 → 最早缓存」淘汰。
 class IoAudioCache extends AudioCache {
   IoAudioCache({
@@ -273,6 +274,17 @@ class IoAudioCache extends AudioCache {
     _notify();
   }
 
+  @override
+  Future<void> scanMediaFiles(List<String> paths) async {
+    if (paths.isEmpty || _injectedDir != null || !Platform.isAndroid) return;
+    if (!_external) return;
+    try {
+      await _storageChannel.invokeMethod<bool>('scanFiles', {
+        'paths': paths,
+      });
+    } catch (_) {}
+  }
+
   // ---------------------------------------------------------------------------
   // 索引与落盘
   // ---------------------------------------------------------------------------
@@ -320,16 +332,48 @@ class IoAudioCache extends AudioCache {
     var changed = false;
     final referenced = <String>{};
     final invalid = <String>[];
+    final scanPaths = <String>{};
 
     for (final id in _entries.keys.toList()) {
-      final entry = _entries[id]!;
+      var entry = _entries[id]!;
       try {
         final file = File('${filesDir.path}/${entry.file}');
         if (entry.file.isEmpty || !await file.exists()) {
           invalid.add(id);
           continue;
         }
-        final len = await file.length();
+        // 旧版本按 <trackId>.<ext> 命名，启动时迁移为「歌手 - 歌名.ext」，
+        // 方便 Poweramp 等本地播放器在文件列表中识别。
+        final legacyName = '${_safeId(id)}.${_safeExt(entry.ext)}';
+        if (entry.file == legacyName) {
+          final friendly = await _pickFileName(
+            filesDir,
+            id,
+            entry.artist,
+            entry.title,
+            entry.ext,
+            ownFile: entry.file,
+          );
+          if (friendly != entry.file) {
+            try {
+              await file.rename('${filesDir.path}/$friendly');
+              scanPaths.add(file.path);
+              scanPaths.add('${filesDir.path}/$friendly');
+              entry = CacheEntryInfo(
+                file: friendly,
+                size: entry.size,
+                ext: entry.ext,
+                createdAt: entry.createdAt,
+                title: entry.title,
+                artist: entry.artist,
+              );
+              _entries[id] = entry;
+              changed = true;
+            } catch (_) {}
+          }
+        }
+        final current = File('${filesDir.path}/${entry.file}');
+        final len = await current.length();
         if (len != entry.size) {
           _entries[id] = CacheEntryInfo(
             file: entry.file,
@@ -359,6 +403,7 @@ class IoAudioCache extends AudioCache {
         if (name.endsWith('.part') || !referenced.contains(name)) {
           try {
             await entity.delete();
+            if (!name.endsWith('.part')) scanPaths.add(entity.path);
             changed = true;
           } catch (_) {}
         }
@@ -367,6 +412,7 @@ class IoAudioCache extends AudioCache {
 
     _recomputeUsed();
     if (changed) await _save();
+    if (scanPaths.isNotEmpty) unawaited(scanMediaFiles(scanPaths.toList()));
   }
 
   void _recomputeUsed() {
@@ -553,7 +599,13 @@ class IoAudioCache extends AudioCache {
       return;
     }
 
-    final fileName = '$safeId.${_safeExt(track.ext)}';
+    final fileName = await _pickFileName(
+      filesDir,
+      track.id,
+      track.artist,
+      track.title,
+      track.ext,
+    );
     try {
       final dest = File('${filesDir.path}/$fileName');
       if (await dest.exists()) await dest.delete();
@@ -572,6 +624,7 @@ class IoAudioCache extends AudioCache {
       _usedBytes += written;
       if (_usedBytes < 0) _usedBytes = 0;
       await _save();
+      unawaited(scanMediaFiles([dest.path]));
       await _enforceInternal();
       _notify();
       debugPrint('audio cache stored ${track.id} size=$written');
@@ -664,9 +717,11 @@ class IoAudioCache extends AudioCache {
     if (_usedBytes < 0) _usedBytes = 0;
     final filesDir = _filesDir;
     if (filesDir == null) return;
+    final path = '${filesDir.path}/${entry.file}';
     try {
-      final file = File('${filesDir.path}/${entry.file}');
+      final file = File(path);
       if (await file.exists()) await file.delete();
+      unawaited(scanMediaFiles([path]));
     } catch (e) {
       debugPrint('audio cache delete file failed ${entry.file}: $e');
     }
@@ -682,14 +737,17 @@ class IoAudioCache extends AudioCache {
     _scheduled.clear();
     final filesDir = _filesDir;
     if (filesDir != null) {
+      final removedPaths = <String>[];
       try {
         await for (final entity in filesDir.list()) {
           if (entity is! File) continue;
           try {
             await entity.delete();
+            removedPaths.add(entity.path);
           } catch (_) {}
         }
       } catch (_) {}
+      if (removedPaths.isNotEmpty) unawaited(scanMediaFiles(removedPaths));
     }
     _entries.clear();
     _usedBytes = 0;
@@ -832,6 +890,103 @@ class IoAudioCache extends AudioCache {
     final cleaned =
         ext.trim().toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
     return cleaned.isEmpty ? 'audio' : cleaned;
+  }
+
+  static String _truncateBytes(String text, int maxBytes) {
+    if (utf8.encode(text).length <= maxBytes) return text;
+    final buf = StringBuffer();
+    var bytes = 0;
+    for (final rune in text.runes) {
+      final s = String.fromCharCode(rune);
+      final len = utf8.encode(s).length;
+      if (bytes + len > maxBytes) break;
+      buf.write(s);
+      bytes += len;
+    }
+    return buf.toString().trim();
+  }
+
+  static String _sanitizeName(String input) {
+    var text = input
+        .replaceAll(RegExp(r'[\x00-\x1f\x7f/\\:*?"<>|]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final runes = text.runes;
+    if (runes.length > 60) {
+      text = String.fromCharCodes(runes.take(60)).trim();
+    }
+    return _truncateBytes(text, 180);
+  }
+
+  /// 缓存文件基础名：`歌手 - 歌名`（缺少歌手或歌名时取另一项）。
+  static String _friendlyBase(String artist, String title) {
+    final a = _sanitizeName(artist);
+    final t = _sanitizeName(title);
+    String combined;
+    if (a.isNotEmpty && t.isNotEmpty) {
+      combined = '$a - $t';
+    } else if (t.isNotEmpty) {
+      combined = t;
+    } else if (a.isNotEmpty) {
+      combined = a;
+    } else {
+      return '';
+    }
+    return _truncateBytes(combined, 180).trim();
+  }
+
+  Set<String> _takenFileNames(String trackId) => {
+        for (final e in _entries.entries)
+          if (e.key != trackId) e.value.file,
+      };
+
+  /// 选择不与其他缓存冲突的文件名；元数据为空时回退到 `<trackId>.<ext>`。
+  Future<String> _pickFileName(
+    Directory filesDir,
+    String trackId,
+    String artist,
+    String title,
+    String ext, {
+    String? ownFile,
+  }) async {
+    final suffix = _safeExt(ext);
+    final base = _friendlyBase(artist, title);
+    final safeId = _safeId(trackId);
+    if (base.isEmpty) {
+      final fallback = '$safeId.$suffix';
+      if (fallback == ownFile) return fallback;
+      final taken = _takenFileNames(trackId);
+      if (!taken.contains(fallback) &&
+          !await File('${filesDir.path}/$fallback').exists()) {
+        return fallback;
+      }
+      return _dedupeName(filesDir, safeId, suffix, trackId, ownFile: ownFile);
+    }
+    final candidate = '$base.$suffix';
+    if (candidate == ownFile) return candidate;
+    final taken = _takenFileNames(trackId);
+    if (!taken.contains(candidate) &&
+        !await File('${filesDir.path}/$candidate').exists()) {
+      return candidate;
+    }
+    return _dedupeName(filesDir, base, suffix, trackId, ownFile: ownFile);
+  }
+
+  Future<String> _dedupeName(
+    Directory filesDir,
+    String base,
+    String suffix,
+    String trackId, {
+    String? ownFile,
+  }) async {
+    final taken = _takenFileNames(trackId);
+    for (var i = 2; i <= 999; i++) {
+      final candidate = '$base ($i).$suffix';
+      if (candidate == ownFile) return candidate;
+      if (taken.contains(candidate)) continue;
+      if (!await File('${filesDir.path}/$candidate').exists()) return candidate;
+    }
+    return '${_safeId(trackId)}.$suffix';
   }
 
   void _notify() {

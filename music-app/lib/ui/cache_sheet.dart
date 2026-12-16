@@ -51,6 +51,9 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
   double _draftGb = 50;
   bool _userEditing = false;
   bool _applying = false;
+  bool _exportingPlaylist = false;
+  String? _playlistStatus;
+  bool _playlistError = false;
 
   @override
   void initState() {
@@ -117,6 +120,30 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
     );
     if (confirmed != true) return;
     await cache.clear();
+  }
+
+  Future<void> _exportPlaylist() async {
+    if (_exportingPlaylist) return;
+    setState(() {
+      _exportingPlaylist = true;
+      _playlistError = false;
+      _playlistStatus = null;
+    });
+    try {
+      final result = await widget.controller.exportPowerampPlaylist();
+      if (!mounted) return;
+      setState(() {
+        _exportingPlaylist = false;
+        _playlistStatus = '已导出 ${result.trackCount} 首：${result.path}';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _exportingPlaylist = false;
+        _playlistError = true;
+        _playlistStatus = '$e';
+      });
+    }
   }
 
   @override
@@ -246,6 +273,8 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
           ),
           const SizedBox(height: 12),
           _buildLocationCard(stats, cache),
+          const SizedBox(height: 12),
+          _buildPowerampCard(stats),
           const SizedBox(height: 18),
           Row(
             children: [
@@ -339,6 +368,114 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
               label: const Text('清空全部缓存'),
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPowerampCard(CacheStats stats) {
+    final canExport =
+        stats.supported && stats.external && !_exportingPlaylist;
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.surfaceHigh,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.queue_music_rounded,
+                  size: 18, color: AppColors.accent),
+              const SizedBox(width: 8),
+              const Text(
+                'Poweramp 曲库',
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.textPrimary,
+                ),
+              ),
+              const Spacer(),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: AppColors.accent.withOpacity(0.14),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: const Text(
+                  'Music/yue',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.accent,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'Poweramp → 设置 → 音乐文件夹 添加「内部存储/Music/yue」并重新扫描：'
+            '已缓存歌曲会以「歌手 - 歌名」文件出现；点下方按钮还会生成全库播放列表'
+            '（本地曲库.m3u8），Poweramp 扫描或在文件管理器打开该文件即可看到全部歌曲。'
+            '已缓存歌曲离线直放，未缓存歌曲经 App 流式播放（需 App 保持后台运行）；'
+            '每次打开 App 会自动刷新播放列表。',
+            style: TextStyle(
+              fontSize: 12,
+              height: 1.4,
+              color: AppColors.textSecondary,
+            ),
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              onPressed: canExport ? _exportPlaylist : null,
+              icon: _exportingPlaylist
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(Icons.playlist_add_rounded, size: 18),
+              label: Text(_exportingPlaylist ? '正在生成…' : '导出 / 更新全库播放列表'),
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 11),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+            ),
+          ),
+          if (!stats.external) ...[
+            const SizedBox(height: 8),
+            const Text(
+              '需先授权并使用 内部存储/Music/yue 目录后才能导出播放列表。',
+              style: TextStyle(
+                fontSize: 11.5,
+                height: 1.4,
+                color: AppColors.warning,
+              ),
+            ),
+          ],
+          if (_playlistStatus != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _playlistStatus!,
+              style: TextStyle(
+                fontSize: 11.5,
+                height: 1.4,
+                color: _playlistError ? AppColors.danger : AppColors.success,
+              ),
+            ),
+          ],
         ],
       ),
     );

@@ -10,5 +10,8 @@ abstract class StreamProxy {
   /// 返回播放器可直接访问的曲目 URL。
   String streamUrl(String trackId);
 
+  /// 本地流代理的基地址（如 http://127.0.0.1:端口）；未就绪或 Web 端返回空字符串。
+  String get baseUrl;
+
   Future<void> stop();
 }

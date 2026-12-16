@@ -3,6 +3,7 @@ package com.localmusic.music_app
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -26,6 +27,13 @@ object StorageBridge {
             when (call.method) {
                 "getCacheDirInfo" -> result.success(cacheDirInfo())
                 "requestAccess" -> result.success(requestAccess())
+                "scanFiles" -> {
+                    val paths = call.argument<List<*>>("paths")
+                        ?.mapNotNull { it as? String }
+                        ?: emptyList()
+                    scanFiles(paths)
+                    result.success(true)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -63,6 +71,17 @@ object StorageBridge {
             ) == PackageManager.PERMISSION_GRANTED
         }
         return true
+    }
+
+    /** 通知系统媒体库扫描/移除公共目录下的文件，让 Poweramp 等本地播放器及时收录。 */
+    private fun scanFiles(paths: List<String>) {
+        val ctx = appContext ?: return
+        val valid = paths.filter { it.isNotBlank() }.toTypedArray()
+        if (valid.isEmpty()) return
+        try {
+            MediaScannerConnection.scanFile(ctx, valid, null, null)
+        } catch (_: Exception) {
+        }
     }
 
     private fun requestAccess(): Boolean {

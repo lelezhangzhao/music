@@ -42,6 +42,9 @@ class IoStreamProxy implements StreamProxy {
   }
 
   @override
+  String get baseUrl => _baseUrl ?? '';
+
+  @override
   Future<void> stop() async {
     final server = _server;
     _server = null;
@@ -50,6 +53,21 @@ class IoStreamProxy implements StreamProxy {
     if (server != null) {
       await server.close(force: true);
     }
+  }
+
+  static String _stripExtension(String id) {
+    final dot = id.lastIndexOf('.');
+    if (dot <= 0 || dot >= id.length - 1) return id;
+    final ext = id.substring(dot + 1);
+    if (ext.length > 5) return id;
+    for (var i = 0; i < ext.length; i++) {
+      final c = ext.codeUnitAt(i);
+      final isDigit = c >= 0x30 && c <= 0x39;
+      final isUpper = c >= 0x41 && c <= 0x5a;
+      final isLower = c >= 0x61 && c <= 0x7a;
+      if (!isDigit && !isUpper && !isLower) return id;
+    }
+    return id.substring(0, dot);
   }
 
   Future<void> _handle(HttpRequest request) async {
@@ -66,9 +84,26 @@ class IoStreamProxy implements StreamProxy {
         await response.close();
         return;
       }
+      // 兼容 /stream/{id}.{ext}（Poweramp 等播放器依赖扩展名识别格式），
+      // 内部查缓存与隧道转发仍使用不带扩展名的 /stream/{id}。
+      String trackId;
+      try {
+        trackId = _stripExtension(
+          Uri.decodeComponent(path.substring('/stream/'.length)),
+        );
+      } catch (_) {
+        response.statusCode = HttpStatus.notFound;
+        await response.close();
+        return;
+      }
+      if (trackId.isEmpty) {
+        response.statusCode = HttpStatus.notFound;
+        await response.close();
+        return;
+      }
+      final upstreamPath = '/stream/${Uri.encodeComponent(trackId)}';
       final cache = _cache;
       if (cache != null) {
-        final trackId = Uri.decodeComponent(path.substring('/stream/'.length));
         try {
           if (await cache.tryServe(request, trackId)) return;
         } catch (_) {
@@ -116,7 +151,7 @@ class IoStreamProxy implements StreamProxy {
       try {
         upstream = await tunnel.request(
           request.method,
-          path,
+          upstreamPath,
           headers: headers.isEmpty ? null : headers,
         );
       } catch (e) {

@@ -81,6 +81,9 @@ class WebStreamProxy implements StreamProxy {
   String streamUrl(String trackId) => '/stream/${Uri.encodeComponent(trackId)}';
 
   @override
+  String get baseUrl => '';
+
+  @override
   Future<void> stop() async {
     _tunnelProvider = null;
     final active = _active.values.toList();

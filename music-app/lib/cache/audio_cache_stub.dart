@@ -40,4 +40,7 @@ class StubAudioCache extends AudioCache {
 
   @override
   Future<void> reloadLocation() async {}
+
+  @override
+  Future<void> scanMediaFiles(List<String> paths) async {}
 }

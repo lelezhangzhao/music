@@ -124,4 +124,70 @@ void main() {
     expect(await File('${filesDir.path}/orphan.mp3').exists(), isFalse);
     expect(await File('${filesDir.path}/broken.part').exists(), isFalse);
   });
+
+  test('启动对账：旧命名迁移为「歌手 - 歌名.ext」，重名自动加序号', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final filesDir = Directory('${tmp.path}/audio_cache/files');
+    await filesDir.create(recursive: true);
+    for (final id in ['t1', 't2', 't3']) {
+      await File('${filesDir.path}/$id.mp3')
+          .writeAsBytes(List<int>.filled(10, 1));
+    }
+    final index = <String, dynamic>{
+      'version': 1,
+      'entries': {
+        't1': {
+          'file': 't1.mp3',
+          'size': 10,
+          'ext': 'mp3',
+          'created_at': 1,
+          'title': '红唇',
+          'artist': '王峰',
+        },
+        't2': {
+          'file': 't2.mp3',
+          'size': 10,
+          'ext': 'mp3',
+          'created_at': 2,
+          'title': '红唇',
+          'artist': '王峰',
+        },
+        't3': {
+          'file': 't3.mp3',
+          'size': 10,
+          'ext': 'mp3',
+          'created_at': 3,
+          'title': 'Back: In/Black',
+          'artist': 'AC/DC',
+        },
+      },
+      'stats': <String, dynamic>{},
+    };
+    await File('${tmp.path}/audio_cache/index.json')
+        .writeAsString(jsonEncode(index));
+
+    final cache = IoAudioCache(directory: tmp);
+    await cache.ensureInitialized();
+
+    expect(cache.isSupported, isTrue);
+    expect(cache.stats.entryCount, 3);
+    expect(await File('${filesDir.path}/王峰 - 红唇.mp3').exists(), isTrue);
+    expect(await File('${filesDir.path}/王峰 - 红唇 (2).mp3').exists(), isTrue);
+    expect(await File('${filesDir.path}/AC DC - Back In Black.mp3').exists(), isTrue);
+    expect(await File('${filesDir.path}/t1.mp3').exists(), isFalse);
+    expect(cache.stats.usedBytes, 30);
+    final saved = jsonDecode(
+      await File('${tmp.path}/audio_cache/index.json').readAsString(),
+    ) as Map<String, dynamic>;
+    final entries = saved['entries'] as Map;
+    expect((entries['t1'] as Map)['file'], '王峰 - 红唇.mp3');
+    expect((entries['t2'] as Map)['file'], '王峰 - 红唇 (2).mp3');
+    expect((entries['t3'] as Map)['file'], 'AC DC - Back In Black.mp3');
+  });
 }

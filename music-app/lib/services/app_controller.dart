@@ -13,6 +13,8 @@ import 'api_client.dart';
 import 'connection_manager.dart';
 import 'lyrics_controller.dart';
 import 'player_controller.dart';
+import 'poweramp_playlist.dart';
+import 'poweramp_playlist_writer.dart';
 
 /// 应用级状态：登录会话、连接管理器、流代理、播放器与本地收藏。
 class AppController extends ChangeNotifier {
@@ -30,6 +32,11 @@ class AppController extends ChangeNotifier {
   LyricsRepository? lyricsRepository;
   AudioCache? audioCache;
   int sessionKey = 0;
+
+  Future<void>? _proxyReady;
+  Future<PowerampPlaylistResult>? _powerampExport;
+
+  bool get exportingPowerampPlaylist => _powerampExport != null;
 
   final Map<String, Track> favorites = <String, Track>{};
 
@@ -110,6 +117,7 @@ class AppController extends ChangeNotifier {
     final manager = ConnectionManager(api: client);
     final streamProxy = createStreamProxy(cache: audioCache);
     final proxyReady = streamProxy.start(manager.ensureTunnel);
+    _proxyReady = proxyReady;
     unawaited(proxyReady.then((_) {}, onError: (Object _) {}));
     final playerController = PlayerController(
       connection: manager,
@@ -131,7 +139,87 @@ class AppController extends ChangeNotifier {
     player = playerController;
     lyrics = lyricsController;
     unawaited(manager.connect());
+    // 流代理就绪后静默刷新 Poweramp 播放列表（流代理端口每次启动会变）
+    unawaited(proxyReady.then((_) async {
+      if (api != client) return;
+      await refreshPowerampPlaylistIfEnabled();
+    }, onError: (Object _) {}));
     _notify();
+  }
+
+  /// 等待流代理就绪（登录后调用）。
+  Future<void> ensureProxyReady() async {
+    try {
+      await _proxyReady;
+    } catch (_) {}
+  }
+
+  Future<bool> isPowerampPlaylistEnabled() async =>
+      _prefs?.getBool('poweramp_playlist_enabled') ?? false;
+
+  Future<void> _setPowerampPlaylistEnabled(bool value) async {
+    try {
+      await _prefs?.setBool('poweramp_playlist_enabled', value);
+    } catch (_) {}
+  }
+
+  /// 导出/更新供 Poweramp 扫描的全库播放列表（Music/yue/本地曲库.m3u8）。
+  Future<PowerampPlaylistResult> exportPowerampPlaylist() {
+    final running = _powerampExport;
+    if (running != null) return running;
+    final future = _exportPowerampPlaylistInternal().whenComplete(() {
+      _powerampExport = null;
+      _notify();
+    });
+    _powerampExport = future;
+    _notify();
+    return future;
+  }
+
+  Future<PowerampPlaylistResult> _exportPowerampPlaylistInternal() async {
+    final client = api;
+    final streamProxy = proxy;
+    final cache = audioCache;
+    if (client == null || streamProxy == null) {
+      throw const PowerampPlaylistException('尚未登录，无法导出播放列表');
+    }
+    if (cache == null || !cache.isSupported) {
+      throw const PowerampPlaylistException('当前平台不支持导出本地播放列表');
+    }
+    await ensureProxyReady();
+    final stats = cache.stats;
+    if (!stats.supported || !stats.external || stats.rootPath.isEmpty) {
+      throw const PowerampPlaylistException(
+        '请先授予「所有文件访问」权限，将缓存目录切换到 内部存储/Music/yue',
+      );
+    }
+    final base = streamProxy.baseUrl;
+    if (base.isEmpty) {
+      throw const PowerampPlaylistException('流代理尚未就绪，请稍后重试');
+    }
+    final tracks = await client.allTracks();
+    if (tracks.isEmpty) {
+      throw const PowerampPlaylistException('曲库为空，未生成播放列表');
+    }
+    final content = buildPowerampPlaylist(tracks, base);
+    final result = await writePowerampPlaylist(
+      cache: cache,
+      rootPath: stats.rootPath,
+      content: content,
+      trackCount: tracks.length,
+    );
+    await _setPowerampPlaylistEnabled(true);
+    return result;
+  }
+
+  /// 曾导出过播放列表时，按当前流代理端口与曲库自动刷新（静默）。
+  Future<void> refreshPowerampPlaylistIfEnabled() async {
+    if (!await isPowerampPlaylistEnabled()) return;
+    try {
+      await exportPowerampPlaylist();
+    } catch (_) {
+      // 静默失败，下次启动或手动导出时重试
+    }
   }
 
   void _loadFavorites(String baseUrl, String user) {
@@ -212,6 +300,7 @@ class AppController extends ChangeNotifier {
 
     final oldProxy = proxy;
     proxy = null;
+    _proxyReady = null;
     if (oldProxy != null) {
       unawaited(oldProxy.stop().catchError((Object _) {}));
     }

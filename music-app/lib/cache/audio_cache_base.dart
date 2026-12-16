@@ -148,4 +148,8 @@ abstract class AudioCache extends ChangeNotifier {
 
   /// 重新检测存储权限与缓存目录（授权返回后调用），必要时切换目录。
   Future<void> reloadLocation();
+
+  /// 通知系统媒体库扫描/移除公共目录下的文件（Android），
+  /// 便于 Poweramp 等本地播放器发现缓存文件与导出的播放列表。
+  Future<void> scanMediaFiles(List<String> paths);
 }
