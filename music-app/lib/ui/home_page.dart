@@ -373,7 +373,7 @@ class _HomePageState extends State<HomePage> {
               _buildCountRow(),
               Expanded(child: _buildList(controller, player)),
               if (_selecting) _buildSelectionBar(),
-              PlayerBar(player: player),
+              PlayerBar(player: player, lyrics: controller.lyrics),
             ],
           ),
         ),

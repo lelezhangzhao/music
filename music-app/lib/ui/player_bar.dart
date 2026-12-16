@@ -1,12 +1,17 @@
 import 'package:flutter/material.dart';
 
+import '../services/lyrics_controller.dart';
 import '../services/player_controller.dart';
+import 'lyrics_page.dart';
 import 'theme.dart';
 
 class PlayerBar extends StatefulWidget {
-  const PlayerBar({super.key, required this.player});
+  const PlayerBar({super.key, required this.player, this.lyrics});
 
   final PlayerController player;
+
+  /// 传入后点击播放条左侧信息区可进入全屏歌词页；避免在歌词页内部递归嵌套时为 null。
+  final LyricsController? lyrics;
 
   @override
   State<PlayerBar> createState() => _PlayerBarState();
@@ -14,6 +19,16 @@ class PlayerBar extends StatefulWidget {
 
 class _PlayerBarState extends State<PlayerBar> {
   double? _dragValue;
+
+  Future<void> _openLyrics() async {
+    final lyrics = widget.lyrics;
+    if (lyrics == null) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => LyricsPage(player: widget.player, lyrics: lyrics),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -47,52 +62,76 @@ class _PlayerBarState extends State<PlayerBar> {
             children: [
               Row(
                 children: [
-                  Container(
-                    width: 42,
-                    height: 42,
-                    decoration: BoxDecoration(
+                  Expanded(
+                    child: InkWell(
                       borderRadius: BorderRadius.circular(12),
-                      gradient: LinearGradient(
-                        colors: [
-                          AppColors.accent.withOpacity(0.95),
-                          AppColors.accent2.withOpacity(0.75),
+                      onTap: widget.lyrics == null ? null : _openLyrics,
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 42,
+                            height: 42,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(12),
+                              gradient: LinearGradient(
+                                colors: [
+                                  AppColors.accent.withOpacity(0.95),
+                                  AppColors.accent2.withOpacity(0.75),
+                                ],
+                              ),
+                            ),
+                            child: const Icon(
+                              Icons.music_note_rounded,
+                              color: Colors.white,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        track.displayTitle,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.w600,
+                                          color: AppColors.textPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                    if (widget.lyrics != null) ...[
+                                      const SizedBox(width: 5),
+                                      const Icon(
+                                        Icons.lyrics_rounded,
+                                        size: 14,
+                                        color: AppColors.accent2,
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  player.loading
+                                      ? '正在通过 P2P 隧道加载…'
+                                      : '${track.displayArtist} · ${track.ext.toUpperCase()}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: AppColors.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                         ],
                       ),
-                    ),
-                    child: const Icon(
-                      Icons.music_note_rounded,
-                      color: Colors.white,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          track.displayTitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w600,
-                            color: AppColors.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          player.loading
-                              ? '正在通过 P2P 隧道加载…'
-                              : '${track.displayArtist} · ${track.ext.toUpperCase()}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: AppColors.textSecondary,
-                          ),
-                        ),
-                      ],
                     ),
                   ),
                   IconButton(

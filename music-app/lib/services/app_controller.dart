@@ -5,10 +5,12 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../cache/audio_cache.dart';
+import '../lyrics/lyrics_repository.dart';
 import '../models/models.dart';
 import '../stream/stream_proxy.dart';
 import 'api_client.dart';
 import 'connection_manager.dart';
+import 'lyrics_controller.dart';
 import 'player_controller.dart';
 
 /// 应用级状态：登录会话、连接管理器、流代理、播放器与本地收藏。
@@ -23,6 +25,8 @@ class AppController extends ChangeNotifier {
   ConnectionManager? connection;
   StreamProxy? proxy;
   PlayerController? player;
+  LyricsController? lyrics;
+  LyricsRepository? lyricsRepository;
   AudioCache? audioCache;
   int sessionKey = 0;
 
@@ -36,8 +40,9 @@ class AppController extends ChangeNotifier {
 
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
-    // 本地音频缓存跨账号共享（设备级），只创建一次
+    // 本地音频缓存与歌词缓存跨账号共享（设备级），只创建一次
     audioCache ??= createAudioCache();
+    lyricsRepository ??= LyricsRepository();
     final savedServer = _prefs?.getString('server_url');
     final savedToken = _prefs?.getString('token');
     final savedUser = _prefs?.getString('username');
@@ -112,10 +117,15 @@ class AppController extends ChangeNotifier {
       proxyReady: proxyReady,
       cache: audioCache,
     );
+    final lyricsController = LyricsController(
+      player: playerController,
+      repository: lyricsRepository ??= LyricsRepository(),
+    );
 
     connection = manager;
     proxy = streamProxy;
     player = playerController;
+    lyrics = lyricsController;
     unawaited(manager.connect());
     _notify();
   }
@@ -180,6 +190,10 @@ class AppController extends ChangeNotifier {
   }
 
   void _disposeSession() {
+    final oldLyrics = lyrics;
+    lyrics = null;
+    oldLyrics?.dispose();
+
     final oldPlayer = player;
     player = null;
     oldPlayer?.dispose();
@@ -207,6 +221,7 @@ class AppController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _disposeSession();
+    lyricsRepository?.dispose();
     super.dispose();
   }
 }

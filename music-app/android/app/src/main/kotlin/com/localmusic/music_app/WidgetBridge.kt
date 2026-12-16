@@ -44,6 +44,7 @@ object WidgetBridge {
         val hasTrack: Boolean = false,
         val title: String = "本地曲库",
         val artist: String = "选择歌曲开始播放",
+        val lyric: String = "",
         val ext: String = "",
         val playing: Boolean = false,
         val positionMs: Long = 0L,
@@ -141,6 +142,7 @@ object WidgetBridge {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val hasTrack = args["has_track"] == true
         val title = args["title"] as? String ?: ""
+        val lyric = args["lyric"] as? String ?: ""
         val playing = args["playing"] == true
         if (!prefs.contains("title") ||
             prefs.getBoolean("has_track", false) != hasTrack ||
@@ -149,10 +151,14 @@ object WidgetBridge {
         ) {
             Log.i(TAG, "state sync has_track=$hasTrack playing=$playing title=$title")
         }
+        if ((prefs.getString("lyric", "") ?: "") != lyric) {
+            Log.i(TAG, "lyric sync line=${lyric.take(40)}")
+        }
         prefs.edit()
             .putBoolean("has_track", hasTrack)
             .putString("title", title)
             .putString("artist", args["artist"] as? String ?: "")
+            .putString("lyric", lyric)
             .putString("ext", args["ext"] as? String ?: "")
             .putBoolean("playing", playing)
             .putLong("position_ms", (args["position_ms"] as? Number)?.toLong() ?: 0L)
@@ -167,6 +173,7 @@ object WidgetBridge {
             hasTrack = prefs.getBoolean("has_track", false),
             title = prefs.getString("title", null) ?: "本地曲库",
             artist = prefs.getString("artist", null) ?: "选择歌曲开始播放",
+            lyric = prefs.getString("lyric", null) ?: "",
             ext = prefs.getString("ext", null) ?: "",
             playing = prefs.getBoolean("playing", false),
             positionMs = prefs.getLong("position_ms", 0L),
@@ -189,9 +196,18 @@ object WidgetBridge {
         val views = RemoteViews(context.packageName, R.layout.widget_music)
         views.setImageViewBitmap(R.id.widget_cover, buildCover(context, state))
         views.setTextViewText(R.id.widget_title, state.title.ifEmpty { "本地曲库" })
+        val showLyric = state.hasTrack && state.lyric.isNotEmpty()
         views.setTextViewText(
             R.id.widget_artist,
-            state.artist.ifEmpty { if (state.hasTrack) "未知歌手" else "选择歌曲开始播放" },
+            if (showLyric) {
+                state.lyric
+            } else {
+                state.artist.ifEmpty { if (state.hasTrack) "未知歌手" else "选择歌曲开始播放" }
+            },
+        )
+        views.setTextColor(
+            R.id.widget_artist,
+            if (showLyric) 0xFFE5E7EB.toInt() else 0xFF9CA3AF.toInt(),
         )
         if (state.hasTrack && state.ext.isNotEmpty()) {
             views.setViewVisibility(R.id.widget_badge, View.VISIBLE)

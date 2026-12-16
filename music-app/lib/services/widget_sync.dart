@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'app_controller.dart';
+import 'lyrics_controller.dart';
 import 'player_controller.dart';
 
 /// 把当前播放状态同步给 Android 4×1 桌面小部件，并接收小部件按钮指令。
@@ -15,6 +16,7 @@ class WidgetSync {
     _channel.setMethodCallHandler(_handleMethodCall);
     _controller.addListener(_onControllerChanged);
     _attachPlayer();
+    _attachLyrics();
     _scheduleSync();
     unawaited(_consumePending());
   }
@@ -24,6 +26,7 @@ class WidgetSync {
 
   final AppController _controller;
   PlayerController? _watchedPlayer;
+  LyricsController? _watchedLyrics;
   Timer? _throttleTimer;
   String? _pendingControl;
   Map<String, Object?> _lastState = <String, Object?>{};
@@ -41,9 +44,23 @@ class WidgetSync {
     _watchedPlayer?.addListener(_onPlayerChanged);
   }
 
+  void _attachLyrics() {
+    final lyrics = _controller.lyrics;
+    if (identical(lyrics, _watchedLyrics)) return;
+    _watchedLyrics?.removeListener(_onLyricsChanged);
+    _watchedLyrics = lyrics;
+    _watchedLyrics?.addListener(_onLyricsChanged);
+  }
+
+  void _onLyricsChanged() {
+    if (_disposed) return;
+    _scheduleSync();
+  }
+
   void _onControllerChanged() {
     if (_disposed) return;
     _attachPlayer();
+    _attachLyrics();
     if (_pendingControl != null && _controller.player != null) {
       final control = _pendingControl!;
       _pendingControl = null;
@@ -61,13 +78,18 @@ class WidgetSync {
     final player = _controller.player;
     final track = player?.current;
     final hasTrack = track != null;
+    final position = player?.position ?? Duration.zero;
+    final lyricLine = hasTrack
+        ? (_controller.lyrics?.lineTextAt(position) ?? '')
+        : '';
     return <String, Object?>{
       'has_track': hasTrack,
       'title': hasTrack ? track.displayTitle : '本地曲库',
       'artist': hasTrack ? track.displayArtist : '选择歌曲开始播放',
+      'lyric': lyricLine,
       'ext': hasTrack ? track.ext.toUpperCase() : '',
       'playing': hasTrack && (player?.playing ?? false),
-      'position_ms': hasTrack ? (player?.position.inMilliseconds ?? 0) : 0,
+      'position_ms': hasTrack ? position.inMilliseconds : 0,
       'duration_ms': hasTrack ? (player?.duration.inMilliseconds ?? 0) : 0,
     };
   }
@@ -78,6 +100,7 @@ class WidgetSync {
     final structural = state['has_track'] != _lastState['has_track'] ||
         state['title'] != _lastState['title'] ||
         state['artist'] != _lastState['artist'] ||
+        state['lyric'] != _lastState['lyric'] ||
         state['ext'] != _lastState['ext'] ||
         state['playing'] != _lastState['playing'];
     if (structural) {
@@ -161,6 +184,7 @@ class WidgetSync {
     _throttleTimer?.cancel();
     if (_started) {
       _watchedPlayer?.removeListener(_onPlayerChanged);
+      _watchedLyrics?.removeListener(_onLyricsChanged);
       _controller.removeListener(_onControllerChanged);
       _channel.setMethodCallHandler(null);
     }
