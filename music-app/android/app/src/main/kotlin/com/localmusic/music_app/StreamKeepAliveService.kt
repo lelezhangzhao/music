@@ -1,0 +1,99 @@
+package com.localmusic.music_app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.IBinder
+
+/**
+ * 前台保活服务：让 App 切到后台时不被系统/MIUI 冻结，
+ * 保证 Poweramp 等外部播放器仍能访问 127.0.0.1 上的本机流代理（P2P 隧道 + 本地缓存）。
+ */
+class StreamKeepAliveService : Service() {
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification())
+        } catch (_: Exception) {
+            stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        try {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
+    }
+
+    private fun buildNotification(): Notification {
+        val ctx = applicationContext
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "本地曲库流代理",
+                    NotificationManager.IMPORTANCE_LOW,
+                )
+                channel.description = "Poweramp 等本地播放器播放本地曲库时保持 App 在线"
+                channel.setShowBadge(false)
+                manager.createNotificationChannel(channel)
+            }
+        }
+        val openIntent = Intent(ctx, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+        val pending = PendingIntent.getActivity(ctx, 0, openIntent, pendingFlags)
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(ctx, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(ctx)
+        }
+        return builder
+            .setContentTitle("本地曲库流代理运行中")
+            .setContentText("Poweramp 等播放器可通过本机流代理播放")
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentIntent(pending)
+            .setOngoing(true)
+            .build()
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "stream_keep_alive"
+        private const val NOTIFICATION_ID = 47201
+
+        fun start(context: Context) {
+            val ctx = context.applicationContext
+            try {
+                val intent = Intent(ctx, StreamKeepAliveService::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ctx.startForegroundService(intent)
+                } else {
+                    ctx.startService(intent)
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        fun stop(context: Context) {
+            val ctx = context.applicationContext
+            try {
+                ctx.stopService(Intent(ctx, StreamKeepAliveService::class.java))
+            } catch (_: Exception) {
+            }
+        }
+    }
+}

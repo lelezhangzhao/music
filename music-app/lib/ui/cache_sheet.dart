@@ -163,7 +163,7 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
           child: cache == null
               ? const _UnsupportedView()
               : AnimatedBuilder(
-                  animation: cache,
+                  animation: Listenable.merge([cache, widget.controller]),
                   builder: (context, _) => _buildBody(context, cache),
                 ),
         ),
@@ -422,7 +422,8 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
             'Poweramp → 设置 → 音乐文件夹 添加「内部存储/Music/yue」并重新扫描：'
             '已缓存歌曲会以「歌手 - 歌名」文件出现；点下方按钮还会生成全库播放列表'
             '（本地曲库.m3u8），Poweramp 扫描或在文件管理器打开该文件即可看到全部歌曲。'
-            '已缓存歌曲离线直放，未缓存歌曲经 App 流式播放（需 App 保持后台运行）；'
+            '播放列表地址为 127.0.0.1 的本机流代理：已缓存歌曲离线直放，未缓存歌曲经 App 的 P2P 隧道在线拉流。'
+            '请保持下方「后台保活」开启，否则切到 Poweramp 后 App 会被系统冻结导致播放失败；'
             '每次打开 App 会自动刷新播放列表。',
             style: TextStyle(
               fontSize: 12,
@@ -431,6 +432,40 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
             ),
           ),
           const SizedBox(height: 10),
+          Row(
+            children: [
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '后台保活',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                    SizedBox(height: 2),
+                    Text(
+                      '切到 Poweramp 播放时保持流代理在线（显示常驻通知）',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        height: 1.35,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Switch(
+                value: widget.controller.powerampKeepAlive,
+                onChanged: (value) =>
+                    widget.controller.setPowerampKeepAliveEnabled(value),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
           SizedBox(
             width: double.infinity,
             child: FilledButton.icon(

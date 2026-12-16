@@ -15,6 +15,7 @@ import 'lyrics_controller.dart';
 import 'player_controller.dart';
 import 'poweramp_playlist.dart';
 import 'poweramp_playlist_writer.dart';
+import 'stream_keepalive.dart';
 
 /// 应用级状态：登录会话、连接管理器、流代理、播放器与本地收藏。
 class AppController extends ChangeNotifier {
@@ -38,6 +39,9 @@ class AppController extends ChangeNotifier {
 
   bool get exportingPowerampPlaylist => _powerampExport != null;
 
+  /// 是否启用「后台保活」前台服务（Poweramp 播放时需要，默认导出播放列表后开启）。
+  bool powerampKeepAlive = false;
+
   final Map<String, Track> favorites = <String, Track>{};
 
   bool get loggedIn => api != null && connection != null && player != null;
@@ -48,6 +52,9 @@ class AppController extends ChangeNotifier {
 
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
+    powerampKeepAlive = _prefs?.getBool('poweramp_keepalive') ??
+        _prefs?.getBool('poweramp_playlist_enabled') ??
+        false;
     // 本地音频缓存与歌词二级缓存跨账号共享（设备级），只创建一次
     audioCache ??= createAudioCache();
     final savedServer = _prefs?.getString('server_url');
@@ -102,6 +109,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> logout() async {
     await _prefs?.remove('token');
+    await setStreamKeepAliveEnabled(false);
     _disposeSession();
     _notify();
   }
@@ -139,8 +147,10 @@ class AppController extends ChangeNotifier {
     player = playerController;
     lyrics = lyricsController;
     unawaited(manager.connect());
-    // 流代理就绪后静默刷新 Poweramp 播放列表（流代理端口每次启动会变）
+    // 流代理就绪后：恢复后台保活并静默刷新播放列表（流代理端口每次启动会变）
     unawaited(proxyReady.then((_) async {
+      if (api != client) return;
+      await _syncPowerampKeepAlive();
       if (api != client) return;
       await refreshPowerampPlaylistIfEnabled();
     }, onError: (Object _) {}));
@@ -161,6 +171,24 @@ class AppController extends ChangeNotifier {
     try {
       await _prefs?.setBool('poweramp_playlist_enabled', value);
     } catch (_) {}
+  }
+
+  /// 手动开关「后台保活」（显示常驻通知，避免切到 Poweramp 后 App 被系统冻结）。
+  Future<void> setPowerampKeepAliveEnabled(bool value) async {
+    powerampKeepAlive = value;
+    try {
+      await _prefs?.setBool('poweramp_keepalive', value);
+    } catch (_) {}
+    await setStreamKeepAliveEnabled(value);
+    _notify();
+  }
+
+  Future<void> _syncPowerampKeepAlive() async {
+    final enabled = _prefs?.getBool('poweramp_keepalive') ??
+        await isPowerampPlaylistEnabled();
+    powerampKeepAlive = enabled;
+    await setStreamKeepAliveEnabled(enabled);
+    _notify();
   }
 
   /// 导出/更新供 Poweramp 扫描的全库播放列表（Music/yue/本地曲库.m3u8）。
@@ -209,6 +237,13 @@ class AppController extends ChangeNotifier {
       trackCount: tracks.length,
     );
     await _setPowerampPlaylistEnabled(true);
+    // 首次导出默认开启后台保活，否则切到 Poweramp 时 App 会被系统冻结导致播放失败
+    if (_prefs?.getBool('poweramp_keepalive') == null) {
+      try {
+        await _prefs?.setBool('poweramp_keepalive', true);
+      } catch (_) {}
+    }
+    await _syncPowerampKeepAlive();
     return result;
   }
 
