@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -426,7 +427,7 @@ def describe_download_rec(rec):
     return str(status)
 
 
-def run_downloader(ids, workers):
+def run_downloader(ids, workers, on_ok=None):
     cmd = [
         sys.executable, "-u", DOWNLOADER,
         "--workers", str(workers),
@@ -437,21 +438,82 @@ def run_downloader(ids, workers):
     ]
     log("[download] 开始下载 %d 条新音乐/待重试音乐 (workers=%d)" % (len(ids), workers))
     os.makedirs(LOG_DIR, exist_ok=True)
+    ok_re = re.compile(r"\[w\d+\] OK id=(\d+) files=(\d+) bytes=(\d+)")
+    retry_re = re.compile(r"\[w\d+\] id=(\d+) 第(\d+)次失败: (.*)")
+    gone_re = re.compile(r"\[w\d+\] 失效 id=(\d+) (.*)")
+    live_done = set()
+    ok_logged = set()
+    ok_count = [0]
+    total = len(ids)
+    rc = None
     try:
         with open(DOWNLOAD_LOG, "a", encoding="utf-8") as out:
             out.write("\n[%s] ===== 新音乐下载开始 ids=%s =====\n" % (time.strftime("%F %T"), ",".join(ids)))
             out.flush()
-            p = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, timeout=7200)
-            rc = p.returncode
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            deadline = time.time() + 7200
+            try:
+                while True:
+                    if time.time() > deadline:
+                        p.kill()
+                        rc = 124
+                        log("[download] 下载子进程超时(2小时)")
+                        break
+                    rlist, _, _ = select.select([p.stdout], [], [], 1.0)
+                    if not rlist:
+                        if p.poll() is not None:
+                            break
+                        continue
+                    line = p.stdout.readline()
+                    if not line:
+                        break
+                    out.write(line)
+                    out.flush()
+                    s = line.strip()
+                    m = ok_re.search(s)
+                    if m:
+                        rid, files, nbytes = m.group(1), int(m.group(2)), int(m.group(3))
+                        live_done.add(rid)
+                        if rid not in ok_logged:
+                            ok_logged.add(rid)
+                            ok_count[0] += 1
+                            log("[download] 已完成 id=%s 文件=%d 大小=%.1fMB 本轮成功 %d/%d" % (
+                                rid, files, nbytes / 1e6, ok_count[0], total))
+                            if on_ok:
+                                try:
+                                    on_ok(rid, files, nbytes)
+                                except Exception as e:
+                                    log("[log] 写每日日志失败: %s" % e)
+                        continue
+                    m = retry_re.search(s)
+                    if m:
+                        log("[download] 失败重试 id=%s 第%s次: %s" % (
+                            m.group(1), m.group(2), m.group(3)[:180]))
+                        continue
+                    m = gone_re.search(s)
+                    if m:
+                        log("[download] 失效 id=%s %s" % (m.group(1), m.group(2)[:180]))
+                        continue
+                if rc is None:
+                    rc = p.wait()
+                else:
+                    p.wait()
+            finally:
+                try:
+                    p.stdout.close()
+                except Exception:
+                    pass
+                if p.poll() is None:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
             out.write("[%s] ===== 新音乐下载结束 rc=%s =====\n" % (time.strftime("%F %T"), rc))
-    except subprocess.TimeoutExpired:
-        log("[download] 下载子进程超时(2小时)")
-        return 124
     except Exception as e:
         log("[download] 启动下载子进程失败: %s" % e)
-        return 1
+        return 1, live_done
     log("[download] 子进程结束 rc=%s" % rc)
-    return rc
+    return rc, live_done
 
 
 def run_cycle(args, wstate):
@@ -558,8 +620,18 @@ def run_cycle(args, wstate):
 
     # 下载新音乐及待重试队列
     attempted_ids = [rid for rid in pending.keys()]
+    live_done_logged = set()
     if attempted_ids:
-        rc = run_downloader(attempted_ids, args.download_workers)
+        def on_download_ok(rid, files, nbytes):
+            info = pending.get(rid)
+            if not info or rid in live_done_logged:
+                return
+            action = log_action.get(rid) or "补下载成功"
+            status_text = "成功(文件%d个, %.1fMB)" % (files, nbytes / 1e6)
+            append_daily_log(today, action, info, status_text)
+            live_done_logged.add(rid)
+
+        rc, live_done = run_downloader(attempted_ids, args.download_workers, on_ok=on_download_ok)
         dst = load_download_state()
         for rid in attempted_ids:
             info = pending.get(rid)
@@ -570,6 +642,8 @@ def run_cycle(args, wstate):
             if status == "done":
                 del pending[rid]
                 txt = describe_download_rec(rec)
+                if rid in live_done_logged:
+                    continue
                 if rid in log_action:
                     events.append((log_action[rid], info, txt))
                 else:
@@ -626,7 +700,7 @@ def run_cycle(args, wstate):
     save_watch_state(wstate)
 
     log("[cycle] 完成: 本次新增=%d, 链接待重试=%d, 下载待重试=%d, 每日日志条目=%d, 用时=%.1fs" % (
-        len(new_cards), len(link_pending), len(pending), len(events), time.time() - t0))
+        len(new_cards), len(link_pending), len(pending), len(events) + len(live_done_logged), time.time() - t0))
 
 
 def main():
