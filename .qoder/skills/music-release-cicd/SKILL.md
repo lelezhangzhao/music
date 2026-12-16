@@ -34,7 +34,8 @@ curl -s "https://api.github.com/repos/lelezhangzhao/music/actions/runs?head_sha=
 ```
 
 - 等到本次提交的 run 为 `completed` 且 `conclusion` 为 `success` 才继续。
-- 若 `failure`/`cancelled`：查失败 job/step（`curl -s https://api.github.com/repos/lelezhangzhao/music/actions/runs/<run_id>/jobs`），本地复现修复（`flutter analyze`、`flutter test`、`go build/vet/test`），重新 commit+push 再等绿灯。
+- 若 `failure`/`cancelled`：查失败 job/step（`curl -s https://api.github.com/repos/lelezhangzhao/music/actions/runs/<run_id>/jobs`），本地复现修复（`flutter analyze --no-fatal-infos --no-fatal-warnings`、`flutter test`、`go build/vet/test`），重新 commit+push 再等绿灯。
+- CI 的 Analyze 使用 `flutter analyze --no-fatal-infos --no-fatal-warnings`（仅 error 级失败，既有 info/warning 已放行）。
 - 部署前确认绿灯对应的是最新 HEAD 的 commit。
 
 ## 3. 部署到手机（仅 CI 成功后执行）
