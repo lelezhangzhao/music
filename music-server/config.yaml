@@ -1,0 +1,21 @@
+listen: ":8080"
+jwt_secret: "local-dev-jwt-secret-change-me"
+db_path: "./data/catalog.db"
+token_ttl_sec: 604800
+session_ttl_sec: 600
+
+agents:
+  - id: "home-music"
+    token: "local-dev-agent-token"
+
+users:
+  - username: "admin"
+    password: "local-dev-password"
+
+turn:
+  enabled: false
+  host: "123.207.233.249"
+  port: 3478
+  tls_port: 5349
+  shared_secret: "local-dev-turn-secret"
+  credential_ttl_sec: 3600

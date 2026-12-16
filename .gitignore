@@ -1,0 +1,41 @@
+# ===== 大型数据与运行时产物（不进版本库） =====
+/downloads/
+/logs/
+/__pycache__/
+*.pyc
+*.pid
+
+# ===== 下载/同步运行状态 =====
+/new_music_watch_state.json
+/download_progress.json
+/download_state.jsonl
+
+# ===== 工具链与构建缓存 =====
+/.tools/
+/music-app/build/
+/music-app/.dart_tool/
+/music-app/android/.gradle/
+/music-app/android/app/debug/
+/music-app/android/app/profile/
+/music-app/android/app/release/
+/music-app/ios/Flutter/ephemeral/
+/music-app/windows/flutter/ephemeral/
+/music-app/linux/flutter/ephemeral/
+/music-app/android/local.properties
+
+# ===== 本地运行数据 / 编译产物二进制 =====
+/music-agent/bin/
+/music-server/bin/
+/music-agent/data/
+/music-server/data/
+/deploy/prod/music-server
+/deploy/prod/music-web.tar.gz
+
+# ===== 敏感凭证（禁止入库，公开仓库） =====
+/.quark_cookie
+/quark_login_qr.png
+/quark_qr_latest_*.png
+/music-agent/config.yaml
+/deploy/prod/secrets.env
+/deploy/prod/music-server.yaml
+/deploy/prod/turnserver.conf

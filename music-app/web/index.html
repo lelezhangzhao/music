@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base href="$FLUTTER_BASE_HREF">
+  <meta charset="UTF-8">
+  <meta content="IE=Edge" http-equiv="X-UA-Compatible">
+  <meta name="description" content="本地曲库 P2P 直连音乐客户端">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#0B0D12">
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <title>本地曲库</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: #0B0D12;
+      overflow: hidden;
+    }
+    #loading {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #9CA3AF;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      letter-spacing: 0.5px;
+      z-index: -1;
+    }
+  </style>
+</head>
+<body>
+  <div id="loading">正在加载本地曲库…</div>
+  <script src="stream_bridge.js"></script>
+  <script src="flutter_bootstrap.js" async></script>
+  <script>
+    (function () {
+      function hideLoading() {
+        var el = document.getElementById('loading');
+        if (el && el.parentNode) el.parentNode.removeChild(el);
+      }
+      window.addEventListener('flutter-first-frame', hideLoading);
+      setTimeout(hideLoading, 5000);
+    })();
+  </script>
+</body>
+</html>

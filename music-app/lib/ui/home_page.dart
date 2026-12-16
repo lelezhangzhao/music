@@ -1,0 +1,1362 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import '../models/models.dart';
+import '../models/track_filter.dart';
+import '../services/app_controller.dart';
+import '../services/connection_manager.dart';
+import '../services/p2p_connection.dart';
+import '../services/player_controller.dart';
+import 'filter_sheet.dart';
+import 'player_bar.dart';
+import 'tag_editor_sheet.dart';
+import 'theme.dart';
+
+class HomePage extends StatefulWidget {
+  const HomePage({super.key, required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  final TextEditingController _searchCtrl = TextEditingController();
+  final ScrollController _scrollCtrl = ScrollController();
+  Timer? _debounce;
+
+  List<Track> _tracks = <Track>[];
+  TrackFilter _filter = TrackFilter();
+  Facets? _facets;
+  int _total = 0;
+  bool _loading = false;
+  bool _loadingMore = false;
+  String? _listError;
+  int _requestSeq = 0;
+  String _lastPlayerKey = '';
+  bool _selecting = false;
+  final Set<String> _selectedIds = <String>{};
+
+  static const int _pageSize = 60;
+
+  @override
+  void initState() {
+    super.initState();
+    final controller = widget.controller;
+    controller.addListener(_onExternalChange);
+    controller.connection?.addListener(_onExternalChange);
+    controller.player?.addListener(_onPlayerChange);
+    _scrollCtrl.addListener(_onScroll);
+    final saved = controller.loadSavedFilter();
+    if (saved != null) {
+      try {
+        _filter = TrackFilter.fromJson(saved);
+      } catch (_) {
+        // 忽略无法解析的历史筛选
+      }
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) => _bootstrap());
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    widget.controller.removeListener(_onExternalChange);
+    widget.controller.connection?.removeListener(_onExternalChange);
+    widget.controller.player?.removeListener(_onPlayerChange);
+    _scrollCtrl.removeListener(_onScroll);
+    _searchCtrl.dispose();
+    _scrollCtrl.dispose();
+    super.dispose();
+  }
+
+  void _onExternalChange() {
+    if (mounted) setState(() {});
+  }
+
+  void _onPlayerChange() {
+    final player = widget.controller.player;
+    if (player == null) return;
+    final key = '${player.current?.id}:${player.playing}';
+    if (key != _lastPlayerKey) {
+      _lastPlayerKey = key;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _bootstrap() async {
+    final connection = widget.controller.connection;
+    if (connection != null && !connection.isConnected) {
+      unawaited(connection.connect());
+    }
+    await Future.wait([_loadTracks(reset: true), _loadFacets()]);
+  }
+
+  Future<void> _loadFacets() async {
+    final api = widget.controller.api;
+    if (api == null) return;
+    if (_filter.favoritesOnly && widget.controller.favorites.isEmpty) {
+      if (mounted) setState(() => _facets = const Facets());
+      return;
+    }
+    try {
+      final f = await api.facets(
+        filterQuery: _filter.toQuery(
+          favoriteIds: _filter.favoritesOnly
+              ? widget.controller.favorites.keys.toList()
+              : null,
+        ),
+      );
+      if (!mounted) return;
+      setState(() => _facets = f);
+    } catch (_) {
+      // 分面加载失败不阻塞主列表
+    }
+  }
+
+  Future<void> _loadTracks({required bool reset}) async {
+    final api = widget.controller.api;
+    if (api == null) return;
+    if (!reset && (_loadingMore || _tracks.length >= _total)) return;
+    if (_filter.favoritesOnly && widget.controller.favorites.isEmpty) {
+      _requestSeq++;
+      setState(() {
+        _tracks = <Track>[];
+        _total = 0;
+        _loading = false;
+        _loadingMore = false;
+        _listError = null;
+      });
+      return;
+    }
+    final seq = ++_requestSeq;
+    setState(() {
+      if (reset) {
+        _loading = true;
+        _loadingMore = false;
+        _listError = null;
+      } else {
+        _loadingMore = true;
+      }
+    });
+    try {
+      final page = await api.tracks(
+        filterQuery: _filter.toQuery(
+          favoriteIds: _filter.favoritesOnly
+              ? widget.controller.favorites.keys.toList()
+              : null,
+        ),
+        limit: _pageSize,
+        offset: reset ? 0 : _tracks.length,
+      );
+      if (!mounted || seq != _requestSeq) return;
+      setState(() {
+        if (reset) {
+          _tracks = page.tracks;
+        } else {
+          _tracks = [..._tracks, ...page.tracks];
+        }
+        _total = page.total;
+        _loading = false;
+        _loadingMore = false;
+        _listError = null;
+      });
+    } catch (e) {
+      if (!mounted || seq != _requestSeq) return;
+      setState(() {
+        _loading = false;
+        _loadingMore = false;
+        _listError = e.toString();
+      });
+    }
+  }
+
+  Future<void> _applyFilter() async {
+    unawaited(widget.controller.saveFilter(_filter.toJson()));
+    setState(() {
+      _selecting = false;
+      _selectedIds.clear();
+    });
+    await Future.wait([_loadTracks(reset: true), _loadFacets()]);
+  }
+
+  Future<void> _reloadAfterTags() async {
+    await Future.wait([_loadTracks(reset: true), _loadFacets()]);
+  }
+
+  void _onSearchChanged(String value) {
+    final term = value.trim();
+    if (_filter.query == term) return;
+    setState(() => _filter.query = term);
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 350), () {
+      if (mounted) _applyFilter();
+    });
+  }
+
+  void _onScroll() {
+    if (_loading || _loadingMore || _listError != null) return;
+    if (_tracks.length >= _total) return;
+    final scroll = _scrollCtrl;
+    if (!scroll.hasClients) return;
+    final position = scroll.position;
+    if (position.pixels >= position.maxScrollExtent - 400) {
+      _loadTracks(reset: false);
+    }
+  }
+
+  Future<void> _refresh() async {
+    final connection = widget.controller.connection;
+    if (connection != null) {
+      unawaited(connection.reconnectNow());
+    }
+    await _reloadAfterTags();
+  }
+
+  void _playTrack(Track track) {
+    final index = _tracks.indexWhere((t) => t.id == track.id);
+    if (index < 0) return;
+    widget.controller.player?.playFrom(_tracks, index);
+  }
+
+  Future<void> _toggleFavorite(Track track) async {
+    await widget.controller.toggleFavorite(track);
+    if (!mounted || !_filter.favoritesOnly) return;
+    unawaited(_reloadAfterTags());
+  }
+
+  Future<void> _openFilterSheet() async {
+    final result = await showFilterSheet(
+      context,
+      controller: widget.controller,
+      filter: _filter,
+    );
+    if (!mounted || result == null) return;
+    final term = _filter.query;
+    setState(() {
+      _filter = result;
+      _filter.query = term;
+    });
+    await _applyFilter();
+  }
+
+  void _toggleFavoritesOnly() {
+    setState(() => _filter.favoritesOnly = !_filter.favoritesOnly);
+    _applyFilter();
+  }
+
+  void _setSort(String value) {
+    if (_filter.sort == value) return;
+    setState(() => _filter.sort = value);
+    _applyFilter();
+  }
+
+  void _removeChip(FilterChipEntry entry) {
+    setState(() {
+      if (entry.dimension == 'query') {
+        _searchCtrl.clear();
+        _filter.query = '';
+      } else {
+        _filter.removeDimension(entry.dimension, entry.value);
+      }
+    });
+    _applyFilter();
+  }
+
+  void _clearAllFilters() {
+    _debounce?.cancel();
+    _searchCtrl.clear();
+    setState(() {
+      _filter.clearDimensions();
+      _filter.query = '';
+      _selecting = false;
+      _selectedIds.clear();
+    });
+    _applyFilter();
+  }
+
+  void _toggleSelecting() {
+    setState(() {
+      _selecting = !_selecting;
+      if (!_selecting) _selectedIds.clear();
+    });
+  }
+
+  void _toggleSelect(Track track) {
+    setState(() {
+      if (!_selecting) {
+        _selecting = true;
+        _selectedIds.add(track.id);
+        return;
+      }
+      if (!_selectedIds.remove(track.id)) {
+        _selectedIds.add(track.id);
+      }
+    });
+  }
+
+  List<Track> get _selectedTracks =>
+      _tracks.where((t) => _selectedIds.contains(t.id)).toList();
+
+  Future<void> _editTags(List<Track> tracks) async {
+    if (tracks.isEmpty) return;
+    await showTagEditorSheet(
+      context,
+      controller: widget.controller,
+      tracks: tracks,
+      facets: _facets,
+      onChanged: _reloadAfterTags,
+    );
+  }
+
+  Future<void> _confirmLogout() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        backgroundColor: AppColors.surface,
+        title: const Text('退出登录',
+            style: TextStyle(color: AppColors.textPrimary)),
+        content: const Text(
+          '退出后将断开与本地代理的 P2P 连接，确定继续吗？',
+          style: TextStyle(color: AppColors.textSecondary),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
+            child: const Text('退出'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await widget.controller.logout();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = widget.controller;
+    final connection = controller.connection;
+    final player = controller.player;
+    if (connection == null || player == null) {
+      return const Scaffold(body: SizedBox.shrink());
+    }
+    final chips = _allChips();
+    return Scaffold(
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFF0B0D12), Color(0xFF10131C)],
+          ),
+        ),
+        child: SafeArea(
+          child: Column(
+            children: [
+              _buildHeader(controller, connection),
+              _buildSearchBar(),
+              _buildToolbar(controller),
+              if (chips.isNotEmpty) _buildActiveChips(chips),
+              _buildCountRow(),
+              Expanded(child: _buildList(controller, player)),
+              if (_selecting) _buildSelectionBar(),
+              PlayerBar(player: player),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  List<FilterChipEntry> _allChips() {
+    final out = <FilterChipEntry>[];
+    final term = _filter.query.trim();
+    if (term.isNotEmpty) {
+      out.add(FilterChipEntry(
+        dimension: 'query',
+        dimensionLabel: '搜索',
+        value: term,
+        label: '搜索',
+        displayLabel: '“$term”',
+      ));
+    }
+    out.addAll(_filter.activeChips());
+    return out;
+  }
+
+  Widget _buildHeader(AppController controller, ConnectionManager connection) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 6, 6),
+      child: Row(
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(11),
+            child: Image.asset(
+              'assets/logo.png',
+              width: 40,
+              height: 40,
+              fit: BoxFit.cover,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '本地曲库',
+                  style: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+                Text(
+                  '${controller.username ?? ''} · 音乐保存在本地',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          _ConnectionPill(connection: connection),
+          IconButton(
+            tooltip: '刷新曲库 / 重连',
+            onPressed: _refresh,
+            icon: const Icon(
+              Icons.refresh_rounded,
+              color: AppColors.textSecondary,
+            ),
+          ),
+          IconButton(
+            tooltip: '退出登录',
+            onPressed: _confirmLogout,
+            icon: const Icon(
+              Icons.logout_rounded,
+              color: AppColors.textSecondary,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSearchBar() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: TextField(
+        controller: _searchCtrl,
+        onChanged: _onSearchChanged,
+        textInputAction: TextInputAction.search,
+        style: const TextStyle(color: AppColors.textPrimary),
+        decoration: InputDecoration(
+          hintText: '搜索歌曲、歌手、专辑、标签',
+          prefixIcon: const Icon(
+            Icons.search_rounded,
+            color: AppColors.textSecondary,
+          ),
+          suffixIcon: _searchCtrl.text.isEmpty
+              ? null
+              : IconButton(
+                  tooltip: '清空',
+                  onPressed: () {
+                    _searchCtrl.clear();
+                    _onSearchChanged('');
+                  },
+                  icon: const Icon(
+                    Icons.close_rounded,
+                    color: AppColors.textSecondary,
+                    size: 20,
+                  ),
+                ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildToolbar(AppController controller) {
+    final active = _filter.activeCount;
+    return SizedBox(
+      height: 36,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        children: [
+          _ToolbarButton(
+            icon: Icons.tune_rounded,
+            label: active > 0 ? '筛选 $active' : '筛选',
+            active: active > 0,
+            onTap: _openFilterSheet,
+          ),
+          const SizedBox(width: 8),
+          _ToolbarButton(
+            icon: _filter.favoritesOnly
+                ? Icons.favorite_rounded
+                : Icons.favorite_border_rounded,
+            label: '收藏 ${controller.favorites.length}',
+            active: _filter.favoritesOnly,
+            onTap: _toggleFavoritesOnly,
+          ),
+          const SizedBox(width: 8),
+          PopupMenuButton<String>(
+            initialValue: _filter.sort,
+            color: AppColors.surfaceHigh,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: const BorderSide(color: AppColors.border),
+            ),
+            onSelected: _setSort,
+            itemBuilder: (context) => [
+              for (final option in kSortOptions)
+                PopupMenuItem<String>(
+                  value: option.value,
+                  height: 40,
+                  child: Row(
+                    children: [
+                      Icon(
+                        option.value == _filter.sort
+                            ? Icons.check_rounded
+                            : Icons.remove,
+                        size: 16,
+                        color: option.value == _filter.sort
+                            ? AppColors.accent
+                            : Colors.transparent,
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        option.label,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          color: option.value == _filter.sort
+                              ? AppColors.accent
+                              : AppColors.textPrimary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+            child: _Pill(
+              icon: Icons.sort_rounded,
+              label: '排序·${sortLabel(_filter.sort)}',
+              active: _filter.sort != 'default',
+            ),
+          ),
+          const SizedBox(width: 8),
+          _ToolbarButton(
+            icon: Icons.checklist_rounded,
+            label: _selecting ? '多选 ${_selectedIds.length}' : '多选',
+            active: _selecting,
+            onTap: _toggleSelecting,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildActiveChips(List<FilterChipEntry> chips) {
+    return SizedBox(
+      height: 38,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+        children: [
+          for (final chip in chips)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: _SelectedChip(
+                label: chip.text,
+                onDeleted: () => _removeChip(chip),
+              ),
+            ),
+          TextButton(
+            onPressed: _clearAllFilters,
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              minimumSize: const Size(0, 28),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              foregroundColor: AppColors.textSecondary,
+            ),
+            child: const Text('清除全部', style: TextStyle(fontSize: 12)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCountRow() {
+    final hasCondition = _filter.hasAnyCondition;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+      child: Row(
+        children: [
+          if (_loading)
+            const SizedBox(
+              width: 12,
+              height: 12,
+              child: CircularProgressIndicator(
+                strokeWidth: 1.8,
+                color: AppColors.accent,
+              ),
+            )
+          else
+            const Icon(
+              Icons.music_note_rounded,
+              size: 13,
+              color: AppColors.textSecondary,
+            ),
+          const SizedBox(width: 5),
+          Text(
+            hasCondition ? '筛选结果 $_total 首' : '共 $_total 首',
+            style: const TextStyle(
+              fontSize: 12,
+              color: AppColors.textSecondary,
+            ),
+          ),
+          if (_filter.activeCount > 0) ...[
+            const SizedBox(width: 8),
+            Text(
+              '已选 ${_filter.activeCount} 项',
+              style: const TextStyle(
+                fontSize: 12,
+                color: AppColors.accent,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+          const Spacer(),
+          if (_filter.sort != 'default')
+            Text(
+              '排序：${sortLabel(_filter.sort)}',
+              style: const TextStyle(
+                fontSize: 11.5,
+                color: AppColors.textSecondary,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildList(AppController controller, PlayerController player) {
+    if (_loading && _tracks.isEmpty) {
+      return const Center(
+        child: CircularProgressIndicator(color: AppColors.accent),
+      );
+    }
+    if (_listError != null && _tracks.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.cloud_off_rounded,
+                size: 44,
+                color: AppColors.textSecondary,
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                '加载曲库失败',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                _listError!,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  color: AppColors.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 16),
+              OutlinedButton.icon(
+                onPressed: () => _loadTracks(reset: true),
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: const Text('重试'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (_tracks.isEmpty) {
+      final favoritesEmpty =
+          _filter.favoritesOnly && controller.favorites.isEmpty;
+      final String message;
+      if (favoritesEmpty) {
+        message = _filter.hasAnyCondition && _filter.activeCount > 1
+            ? '收藏中没有符合筛选条件的歌曲'
+            : '还没有收藏歌曲';
+      } else if (_filter.hasAnyCondition) {
+        message = '没有符合筛选条件的歌曲';
+      } else {
+        message = '曲库中还没有歌曲';
+      }
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              _filter.favoritesOnly
+                  ? Icons.favorite_border_rounded
+                  : Icons.music_off_rounded,
+              size: 48,
+              color: AppColors.textSecondary,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              message,
+              style: const TextStyle(
+                fontSize: 14,
+                color: AppColors.textSecondary,
+              ),
+            ),
+            if (_filter.hasAnyCondition) ...[
+              const SizedBox(height: 14),
+              OutlinedButton.icon(
+                onPressed: _clearAllFilters,
+                icon: const Icon(Icons.filter_alt_off_rounded, size: 17),
+                label: const Text('清除筛选条件'),
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+    return RefreshIndicator(
+      color: AppColors.accent,
+      backgroundColor: AppColors.surfaceHigh,
+      onRefresh: _refresh,
+      child: ListView.builder(
+        controller: _scrollCtrl,
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(12, 2, 12, 16),
+        itemCount: _tracks.length + 1,
+        itemBuilder: (context, index) {
+          if (index >= _tracks.length) {
+            return _buildFooter(_tracks.length);
+          }
+          final track = _tracks[index];
+          final isCurrent = player.current?.id == track.id;
+          return _TrackTile(
+            track: track,
+            index: index,
+            isCurrent: isCurrent,
+            isPlaying: isCurrent && player.playing,
+            isFavorite: controller.isFavorite(track.id),
+            selecting: _selecting,
+            selected: _selectedIds.contains(track.id),
+            onTap: () =>
+                _selecting ? _toggleSelect(track) : _playTrack(track),
+            onLongPress: () => _editTags([track]),
+            onToggleFavorite: () => _toggleFavorite(track),
+            onEditTags: () => _editTags([track]),
+            onStartSelect: () => _toggleSelect(track),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildFooter(int loaded) {
+    if (_loadingMore) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 18),
+        child: Center(
+          child: SizedBox(
+            width: 20,
+            height: 20,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              color: AppColors.accent,
+            ),
+          ),
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 16),
+      child: Center(
+        child: Text(
+          loaded >= _total
+              ? '已加载全部 $loaded 首'
+              : '已加载 $loaded / $_total 首，继续下滑加载更多',
+          style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSelectionBar() {
+    final allSelected =
+        _tracks.isNotEmpty && _selectedIds.length >= _tracks.length;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 6, 12, 6),
+      decoration: const BoxDecoration(
+        color: AppColors.surfaceHigh,
+        border: Border(top: BorderSide(color: AppColors.border)),
+      ),
+      child: Row(
+        children: [
+          Text(
+            '已选 ${_selectedIds.length} 首',
+            style: const TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: AppColors.accent,
+            ),
+          ),
+          const SizedBox(width: 6),
+          TextButton(
+            onPressed: () {
+              setState(() {
+                if (allSelected) {
+                  _selectedIds.clear();
+                } else {
+                  _selectedIds.addAll(_tracks.map((e) => e.id));
+                }
+              });
+            },
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              minimumSize: const Size(0, 30),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            child: Text(
+              allSelected ? '取消全选' : '全选当前',
+              style: const TextStyle(fontSize: 12.5),
+            ),
+          ),
+          const Spacer(),
+          FilledButton.icon(
+            onPressed: _selectedIds.isEmpty
+                ? null
+                : () => _editTags(_selectedTracks),
+            icon: const Icon(Icons.sell_outlined, size: 16),
+            label: const Text('打标签'),
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              minimumSize: const Size(0, 34),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ConnectionPill extends StatelessWidget {
+  const _ConnectionPill({required this.connection});
+
+  final ConnectionManager connection;
+
+  @override
+  Widget build(BuildContext context) {
+    Color color;
+    String label;
+    bool spinning = false;
+
+    switch (connection.status) {
+      case LinkStatus.connected:
+        if (connection.mode == LinkMode.relay) {
+          color = AppColors.warning;
+          label = '中继';
+        } else if (connection.mode == LinkMode.direct) {
+          color = AppColors.success;
+          label = 'P2P 直连';
+        } else {
+          color = AppColors.success;
+          label = '已连接';
+        }
+        break;
+      case LinkStatus.connecting:
+        color = AppColors.accent2;
+        label = '连接中';
+        spinning = true;
+        break;
+      case LinkStatus.reconnecting:
+        color = AppColors.warning;
+        label = '重连中';
+        spinning = true;
+        break;
+      case LinkStatus.failed:
+        color = AppColors.danger;
+        label = '未连接';
+        break;
+      case LinkStatus.idle:
+        color = AppColors.textSecondary;
+        label = '未连接';
+        break;
+    }
+
+    return Tooltip(
+      message: () {
+        final err = connection.error;
+        final base = connection.isConnected
+            ? '与本地 music-agent 的 WebRTC DataChannel 已建立'
+            : '点击立即重试连接';
+        return err == null ? base : '$base\n$err';
+      }(),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: connection.isConnected
+            ? null
+            : () {
+                connection.reconnectNow();
+              },
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: color.withOpacity(0.12),
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: color.withOpacity(0.35)),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (spinning)
+                SizedBox(
+                  width: 10,
+                  height: 10,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.8,
+                    color: color,
+                  ),
+                )
+              else
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+                ),
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: color,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Pill extends StatelessWidget {
+  const _Pill({required this.icon, required this.label, required this.active});
+
+  final IconData icon;
+  final String label;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: active ? AppColors.accent.withOpacity(0.22) : AppColors.surfaceHigh,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(
+          color: active ? AppColors.accent.withOpacity(0.8) : AppColors.border,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 14, color: active ? AppColors.accent : AppColors.textSecondary),
+          const SizedBox(width: 5),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+              color: active ? AppColors.accent : AppColors.textSecondary,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ToolbarButton extends StatelessWidget {
+  const _ToolbarButton({
+    required this.icon,
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: onTap,
+        child: _Pill(icon: icon, label: label, active: active),
+      ),
+    );
+  }
+}
+
+class _SelectedChip extends StatelessWidget {
+  const _SelectedChip({required this.label, required this.onDeleted});
+
+  final String label;
+  final VoidCallback onDeleted;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.only(left: 10),
+      decoration: BoxDecoration(
+        color: AppColors.accent.withOpacity(0.16),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: AppColors.accent.withOpacity(0.55)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 180),
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: AppColors.accent,
+              ),
+            ),
+          ),
+          InkWell(
+            borderRadius: BorderRadius.circular(999),
+            onTap: onDeleted,
+            child: const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+              child: Icon(Icons.close_rounded, size: 14, color: AppColors.accent),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TrackTile extends StatelessWidget {
+  const _TrackTile({
+    required this.track,
+    required this.index,
+    required this.isCurrent,
+    required this.isPlaying,
+    required this.isFavorite,
+    required this.selecting,
+    required this.selected,
+    required this.onTap,
+    required this.onLongPress,
+    required this.onToggleFavorite,
+    required this.onEditTags,
+    required this.onStartSelect,
+  });
+
+  final Track track;
+  final int index;
+  final bool isCurrent;
+  final bool isPlaying;
+  final bool isFavorite;
+  final bool selecting;
+  final bool selected;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+  final VoidCallback onToggleFavorite;
+  final VoidCallback onEditTags;
+  final VoidCallback onStartSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final labels = <String>{
+      if (track.category.isNotEmpty) track.category,
+      if (track.lang.isNotEmpty) track.lang,
+      ...track.userTags.map((e) => '#$e'),
+      ...track.tags
+          .where((e) => !track.userTags.contains(e))
+          .map((e) => '#$e'),
+    }.toList();
+    final meta = [
+      track.displayArtist,
+      if (track.album.isNotEmpty) track.album,
+    ].join(' · ');
+    final bgColor = selecting && selected
+        ? AppColors.accent.withOpacity(0.16)
+        : isCurrent
+            ? AppColors.accent.withOpacity(0.14)
+            : Colors.transparent;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Material(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(14),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onTap: onTap,
+          onLongPress: selecting ? null : onLongPress,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            child: Row(
+              children: [
+                if (selecting)
+                  Container(
+                    width: 40,
+                    height: 40,
+                    alignment: Alignment.center,
+                    child: Container(
+                      width: 22,
+                      height: 22,
+                      decoration: BoxDecoration(
+                        color: selected ? AppColors.accent : Colors.transparent,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: selected ? AppColors.accent : AppColors.border,
+                          width: 1.5,
+                        ),
+                      ),
+                      child: selected
+                          ? const Icon(Icons.check_rounded,
+                              size: 16, color: Colors.white)
+                          : null,
+                    ),
+                  )
+                else
+                  Container(
+                    width: 40,
+                    height: 40,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: isCurrent
+                          ? AppColors.accent.withOpacity(0.25)
+                          : AppColors.surfaceHigh,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: isPlaying
+                        ? const Icon(
+                            Icons.equalizer_rounded,
+                            color: AppColors.accent,
+                            size: 20,
+                          )
+                        : Text(
+                            '${index + 1}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: isCurrent
+                                  ? AppColors.accent
+                                  : AppColors.textSecondary,
+                            ),
+                          ),
+                  ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        track.displayTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight:
+                              isCurrent ? FontWeight.w700 : FontWeight.w500,
+                          color: isCurrent
+                              ? AppColors.accent
+                              : AppColors.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        meta,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                      if (labels.isNotEmpty) ...[
+                        const SizedBox(height: 3),
+                        Wrap(
+                          spacing: 4,
+                          runSpacing: 2,
+                          children: [
+                            for (final label in labels.take(4))
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 5,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: AppColors.surfaceHigh,
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Text(
+                                  label,
+                                  style: const TextStyle(
+                                    fontSize: 9.5,
+                                    color: AppColors.textSecondary,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                _FormatBadge(ext: track.ext),
+                if (!selecting) ...[
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    constraints:
+                        const BoxConstraints(minWidth: 34, minHeight: 34),
+                    padding: EdgeInsets.zero,
+                    tooltip: isFavorite ? '取消收藏' : '收藏',
+                    onPressed: onToggleFavorite,
+                    icon: Icon(
+                      isFavorite
+                          ? Icons.favorite_rounded
+                          : Icons.favorite_border_rounded,
+                      size: 19,
+                      color:
+                          isFavorite ? AppColors.danger : AppColors.textSecondary,
+                    ),
+                  ),
+                  PopupMenuButton<String>(
+                    tooltip: '更多',
+                    padding: EdgeInsets.zero,
+                    color: AppColors.surfaceHigh,
+                    icon: const Icon(
+                      Icons.more_vert_rounded,
+                      size: 18,
+                      color: AppColors.textSecondary,
+                    ),
+                    onSelected: (value) {
+                      if (value == 'tag') {
+                        onEditTags();
+                      } else if (value == 'select') {
+                        onStartSelect();
+                      }
+                    },
+                    itemBuilder: (context) => const [
+                      PopupMenuItem<String>(
+                        value: 'tag',
+                        height: 38,
+                        child: Row(
+                          children: [
+                            Icon(Icons.sell_outlined,
+                                size: 16, color: AppColors.textSecondary),
+                            SizedBox(width: 8),
+                            Text('编辑标签', style: TextStyle(fontSize: 13)),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem<String>(
+                        value: 'select',
+                        height: 38,
+                        child: Row(
+                          children: [
+                            Icon(Icons.checklist_rounded,
+                                size: 17, color: AppColors.textSecondary),
+                            SizedBox(width: 8),
+                            Text('多选', style: TextStyle(fontSize: 13)),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FormatBadge extends StatelessWidget {
+  const _FormatBadge({required this.ext});
+
+  final String ext;
+
+  @override
+  Widget build(BuildContext context) {
+    final lower = ext.toLowerCase();
+    Color color;
+    switch (lower) {
+      case 'flac':
+      case 'wav':
+        color = AppColors.accent2;
+        break;
+      case 'mp3':
+        color = AppColors.accent;
+        break;
+      case 'm4a':
+      case 'aac':
+      case 'ogg':
+        color = AppColors.warning;
+        break;
+      default:
+        color = AppColors.textSecondary;
+    }
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.12),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: color.withOpacity(0.3)),
+      ),
+      child: Text(
+        lower.isEmpty ? '?' : lower.toUpperCase(),
+        style: TextStyle(
+          fontSize: 9.5,
+          fontWeight: FontWeight.w700,
+          color: color,
+          letterSpacing: 0.4,
+        ),
+      ),
+    );
+  }
+}
+

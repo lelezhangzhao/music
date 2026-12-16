@@ -1,0 +1,207 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../models/models.dart';
+import '../stream/stream_proxy.dart';
+import 'api_client.dart';
+import 'connection_manager.dart';
+import 'player_controller.dart';
+
+/// 应用级状态：登录会话、连接管理器、流代理、播放器与本地收藏。
+class AppController extends ChangeNotifier {
+  SharedPreferences? _prefs;
+  bool _disposed = false;
+
+  bool initializing = true;
+  ApiClient? api;
+  String? username;
+  String? serverUrl;
+  ConnectionManager? connection;
+  StreamProxy? proxy;
+  PlayerController? player;
+  int sessionKey = 0;
+
+  final Map<String, Track> favorites = <String, Track>{};
+
+  bool get loggedIn => api != null && connection != null && player != null;
+
+  List<Track> get favoriteTracks => favorites.values.toList().reversed.toList();
+
+  bool isFavorite(String trackId) => favorites.containsKey(trackId);
+
+  Future<void> init() async {
+    _prefs = await SharedPreferences.getInstance();
+    final savedServer = _prefs?.getString('server_url');
+    final savedToken = _prefs?.getString('token');
+    final savedUser = _prefs?.getString('username');
+    if (savedServer != null &&
+        savedServer.isNotEmpty &&
+        savedToken != null &&
+        savedToken.isNotEmpty &&
+        savedUser != null &&
+        savedUser.isNotEmpty) {
+      final client = ApiClient(savedServer)..token = savedToken;
+      var tokenValid = true;
+      try {
+        await client.agents();
+      } on ApiException catch (e) {
+        if (e.status == 401) {
+          tokenValid = false;
+        }
+      } catch (_) {
+        // 服务器暂时不可达时保留本地登录态，进入首页后自动重连
+      }
+      if (tokenValid) {
+        await _activate(client, savedUser);
+      } else {
+        await _prefs?.remove('token');
+        client.close();
+      }
+    }
+    initializing = false;
+    _notify();
+  }
+
+  Future<void> login({
+    required String serverUrl,
+    required String username,
+    required String password,
+  }) async {
+    final client = ApiClient(serverUrl);
+    try {
+      final result = await client.login(username.trim(), password);
+      client.token = result.token;
+      await _prefs?.setString('server_url', client.baseUrl);
+      await _prefs?.setString('token', result.token);
+      await _prefs?.setString('username', username.trim());
+      await _activate(client, username.trim());
+    } catch (e) {
+      client.close();
+      rethrow;
+    }
+  }
+
+  Future<void> logout() async {
+    await _prefs?.remove('token');
+    _disposeSession();
+    _notify();
+  }
+
+  Future<void> _activate(ApiClient client, String user) async {
+    _disposeSession();
+    api = client;
+    username = user;
+    serverUrl = client.baseUrl;
+    sessionKey++;
+    _loadFavorites(client.baseUrl, user);
+
+    final manager = ConnectionManager(api: client);
+    final streamProxy = createStreamProxy();
+    final proxyReady = streamProxy.start(manager.ensureTunnel);
+    unawaited(proxyReady.then((_) {}, onError: (Object _) {}));
+    final playerController = PlayerController(
+      connection: manager,
+      proxy: streamProxy,
+      proxyReady: proxyReady,
+    );
+
+    connection = manager;
+    proxy = streamProxy;
+    player = playerController;
+    unawaited(manager.connect());
+    _notify();
+  }
+
+  void _loadFavorites(String baseUrl, String user) {
+    favorites.clear();
+    final raw = _prefs?.getString(_favoritesKey(baseUrl, user));
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        for (final item in decoded) {
+          if (item is Map) {
+            final track = Track.fromJson(item.cast<String, dynamic>());
+            if (track.id.isNotEmpty) favorites[track.id] = track;
+          }
+        }
+      }
+    } catch (_) {
+      // 忽略损坏的本地收藏数据
+    }
+  }
+
+  String _favoritesKey(String baseUrl, String user) => 'favorites::$baseUrl::$user';
+
+  String _filterKey() =>
+      'filter::${api?.baseUrl ?? serverUrl ?? ''}::${username ?? ''}';
+
+  Map<String, dynamic>? loadSavedFilter() {
+    final raw = _prefs?.getString(_filterKey());
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) return decoded.cast<String, dynamic>();
+    } catch (_) {
+      // 忽略损坏的本地筛选记忆
+    }
+    return null;
+  }
+
+  Future<void> saveFilter(Map<String, dynamic> data) async {
+    try {
+      await _prefs?.setString(_filterKey(), jsonEncode(data));
+    } catch (_) {}
+  }
+
+  Future<void> toggleFavorite(Track track) async {
+    if (favorites.containsKey(track.id)) {
+      favorites.remove(track.id);
+    } else {
+      favorites[track.id] = track;
+    }
+    final baseUrl = api?.baseUrl ?? serverUrl ?? '';
+    final user = username ?? '';
+    try {
+      await _prefs?.setString(
+        _favoritesKey(baseUrl, user),
+        jsonEncode(favorites.values.map((t) => t.toJson()).toList()),
+      );
+    } catch (_) {}
+    _notify();
+  }
+
+  void _disposeSession() {
+    final oldPlayer = player;
+    player = null;
+    oldPlayer?.dispose();
+
+    final oldConnection = connection;
+    connection = null;
+    oldConnection?.dispose();
+
+    final oldProxy = proxy;
+    proxy = null;
+    if (oldProxy != null) {
+      unawaited(oldProxy.stop().catchError((Object _) {}));
+    }
+
+    final oldApi = api;
+    api = null;
+    oldApi?.close();
+  }
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _disposeSession();
+    super.dispose();
+  }
+}

@@ -1,0 +1,26 @@
+# 腾讯云端控制面配置示例（复制为 config.yaml 后修改）
+listen: ":8080"
+# 生产环境建议启用 TLS（需已备案域名）
+# tls_cert: "/etc/letsencrypt/live/music.example.com/fullchain.pem"
+# tls_key: "/etc/letsencrypt/live/music.example.com/privkey.pem"
+jwt_secret: "请替换为随机长字符串"
+db_path: "./data/catalog.db"
+token_ttl_sec: 604800
+session_ttl_sec: 600
+
+agents:
+  - id: "home-music"
+    token: "请替换为与本地 music-agent 一致的随机 token"
+
+users:
+  - username: "admin"
+    password: "请替换为强密码"
+
+turn:
+  enabled: true
+  host: "123.207.233.249"
+  port: 3478
+  tls_port: 5349
+  # 与 /etc/turnserver.conf 中的 static-auth-secret 保持一致
+  shared_secret: "请替换为与 coturn static-auth-secret 一致的随机字符串"
+  credential_ttl_sec: 3600

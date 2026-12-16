@@ -1,0 +1,10 @@
+# 本地曲库代理配置示例（复制为 config.yaml 后修改）
+server_url: "https://music.example.com"     # 腾讯云控制面地址，开发期可用 http://123.207.233.249:8080
+agent_id: "home-music"
+agent_token: "替换为与 music-server config.yaml 中一致的 agent token"
+library_dir: "../downloads"                # 音乐文件根目录
+excel_path: "../52ape全部音乐列表.xlsx"    # 可选：rid -> 标题/歌手 元数据来源
+local_listen: "127.0.0.1:8088"             # 本地回环 HTTP 服务（仅本机调试用）
+db_path: "./data/library.db"
+heartbeat_sec: 30
+probe_interval_sec: 300

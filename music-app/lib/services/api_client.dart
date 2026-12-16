@@ -1,0 +1,263 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import '../models/models.dart';
+
+class ApiException implements Exception {
+  ApiException(this.status, this.code, this.message);
+
+  final int status;
+  final String code;
+  final String message;
+
+  @override
+  String toString() => message.isEmpty ? '请求失败（HTTP $status）' : message;
+}
+
+class LoginResult {
+  const LoginResult({
+    required this.token,
+    required this.expiresAt,
+    required this.username,
+  });
+
+  final String token;
+  final int expiresAt;
+  final String username;
+}
+
+class ApiClient {
+  ApiClient(String baseUrl) : _baseUrl = _normalize(baseUrl);
+
+  final String _baseUrl;
+  String? token;
+  final http.Client _http = http.Client();
+
+  String get baseUrl => _baseUrl;
+
+  static String _normalize(String input) {
+    var url = input.trim();
+    if (url.isEmpty) url = 'http://127.0.0.1:8080';
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+      url = 'http://$url';
+    }
+    while (url.endsWith('/')) {
+      url = url.substring(0, url.length - 1);
+    }
+    return url;
+  }
+
+  Uri _uri(String path, [Map<String, dynamic>? query]) {
+    final base = Uri.parse(_baseUrl);
+    final prefix = base.path.replaceAll(RegExp(r'/+$'), '');
+    return base.replace(
+      path: '$prefix$path',
+      queryParameters: (query == null || query.isEmpty) ? null : query,
+    );
+  }
+
+  Map<String, String> _headers({bool json = false}) => {
+        if (token != null && token!.isNotEmpty) 'Authorization': 'Bearer $token',
+        if (json) 'Content-Type': 'application/json',
+      };
+
+  Never _throwHttp(http.Response resp) {
+    String code = 'http_${resp.statusCode}';
+    String message = '请求失败（HTTP ${resp.statusCode}）';
+    try {
+      final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
+      if (decoded is Map) {
+        code = (decoded['error'] ?? code).toString();
+        final msg = decoded['message'];
+        if (msg != null && msg.toString().isNotEmpty) {
+          message = msg.toString();
+        }
+      }
+    } catch (_) {
+      // 非 JSON 响应，保留默认提示
+    }
+    throw ApiException(resp.statusCode, code, message);
+  }
+
+  Future<Map<String, dynamic>> _decodeMap(http.Response resp) async {
+    final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
+    if (decoded is Map) return decoded.cast<String, dynamic>();
+    throw ApiException(resp.statusCode, 'bad_response', '服务器返回了无法解析的数据');
+  }
+
+  Future<LoginResult> login(String username, String password) async {
+    final resp = await _http
+        .post(
+          _uri('/api/v1/auth/login'),
+          headers: _headers(json: true),
+          body: jsonEncode({'username': username, 'password': password}),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) _throwHttp(resp);
+    final map = await _decodeMap(resp);
+    return LoginResult(
+      token: (map['token'] ?? '').toString(),
+      expiresAt: (map['expires_at'] as num?)?.toInt() ?? 0,
+      username: (map['username'] ?? username).toString(),
+    );
+  }
+
+  Future<List<AgentStatus>> agents() async {
+    final resp = await _http
+        .get(_uri('/api/v1/agents'), headers: _headers())
+        .timeout(const Duration(seconds: 10));
+    if (resp.statusCode != 200) _throwHttp(resp);
+    final map = await _decodeMap(resp);
+    final raw = map['agents'];
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map>()
+        .map((e) => AgentStatus.fromJson(e.cast<String, dynamic>()))
+        .toList();
+  }
+
+  Future<TrackPage> tracks({
+    Map<String, dynamic> filterQuery = const {},
+    String agentId = '',
+    int limit = 60,
+    int offset = 0,
+  }) async {
+    final query = <String, dynamic>{
+      ...filterQuery,
+      'limit': '$limit',
+      'offset': '$offset',
+      if (agentId.isNotEmpty) 'agent_id': agentId,
+    };
+    final resp = await _http
+        .get(_uri('/api/v1/library/tracks', query), headers: _headers())
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) _throwHttp(resp);
+    final map = await _decodeMap(resp);
+    final tracks = (map['tracks'] as List?)
+            ?.whereType<Map>()
+            .map((e) => Track.fromJson(e.cast<String, dynamic>()))
+            .toList() ??
+        const <Track>[];
+    final agentRaw = map['agent'];
+    return TrackPage(
+      tracks: tracks,
+      total: (map['total'] as num?)?.toInt() ?? tracks.length,
+      limit: (map['limit'] as num?)?.toInt() ?? limit,
+      offset: (map['offset'] as num?)?.toInt() ?? offset,
+      agent: agentRaw is Map
+          ? AgentStatus.fromJson(agentRaw.cast<String, dynamic>())
+          : null,
+    );
+  }
+
+  Future<Facets> facets({
+    Map<String, dynamic> filterQuery = const {},
+    String agentId = '',
+  }) async {
+    final query = <String, dynamic>{
+      ...filterQuery,
+      if (agentId.isNotEmpty) 'agent_id': agentId,
+    };
+    final resp = await _http
+        .get(_uri('/api/v1/library/facets', query), headers: _headers())
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) _throwHttp(resp);
+    final map = await _decodeMap(resp);
+    return Facets.fromJson(map);
+  }
+
+  Future<List<ArtistCount>> artists({
+    String q = '',
+    String letter = '',
+    String agentId = '',
+    int limit = 0,
+  }) async {
+    final resp = await _http
+        .get(
+          _uri('/api/v1/library/artists', {
+            if (q.trim().isNotEmpty) 'q': q.trim(),
+            if (letter.isNotEmpty) 'letter': letter,
+            if (limit > 0) 'limit': '$limit',
+            if (agentId.isNotEmpty) 'agent_id': agentId,
+          }),
+          headers: _headers(),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) _throwHttp(resp);
+    final map = await _decodeMap(resp);
+    return (map['artists'] as List?)
+            ?.whereType<Map>()
+            .map((e) => ArtistCount.fromJson(e.cast<String, dynamic>()))
+            .toList() ??
+        const <ArtistCount>[];
+  }
+
+  Future<void> updateTrackTags({
+    required List<String> trackIds,
+    List<String> add = const [],
+    List<String> remove = const [],
+    String agentId = '',
+  }) async {
+    final resp = await _http
+        .post(
+          _uri('/api/v1/library/tracks/tags'),
+          headers: _headers(json: true),
+          body: jsonEncode({
+            if (agentId.isNotEmpty) 'agent_id': agentId,
+            'track_ids': trackIds,
+            'add': add,
+            'remove': remove,
+          }),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) _throwHttp(resp);
+  }
+
+  Future<void> deleteUserTag(String tag, {String agentId = ''}) async {
+    final resp = await _http
+        .delete(
+          _uri('/api/v1/library/tags', {
+            'tag': tag,
+            if (agentId.isNotEmpty) 'agent_id': agentId,
+          }),
+          headers: _headers(),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) _throwHttp(resp);
+  }
+
+  Future<ConnectSession> createSession({String agentId = ''}) async {
+    final resp = await _http
+        .post(
+          _uri('/api/v1/connect/session'),
+          headers: _headers(json: true),
+          body: jsonEncode({if (agentId.isNotEmpty) 'agent_id': agentId}),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) _throwHttp(resp);
+    final map = await _decodeMap(resp);
+    return ConnectSession.fromJson(map);
+  }
+
+  /// 把 server 返回的相对信号路径解析成完整的 ws(s):// 地址。
+  String resolveWsUrl(String signalPath) {
+    final base = Uri.parse(_baseUrl);
+    final scheme = base.scheme == 'https' ? 'wss' : 'ws';
+    final prefix = base.path.replaceAll(RegExp(r'/+$'), '');
+    final normalized = signalPath.startsWith('/') ? signalPath : '/$signalPath';
+    final parsed = Uri.parse(normalized);
+    return base
+        .replace(
+          scheme: scheme,
+          path: '$prefix${parsed.path}',
+          query: parsed.hasQuery ? parsed.query : null,
+        )
+        .toString();
+  }
+
+  void close() {
+    _http.close();
+  }
+}

@@ -1,0 +1,10 @@
+# 本地曲库代理生产配置示例：复制为 /etc/music-agent/config.yaml 并替换所有密钥
+server_url: "https://music.example.com"
+agent_id: "home-music"
+agent_token: "请替换为与 music-server 一致的 agent token"
+library_dir: "/home/zhangzhao/音乐/downloads"
+excel_path: "/home/zhangzhao/音乐/52ape全部音乐列表.xlsx"
+local_listen: "127.0.0.1:8088"
+db_path: "/var/lib/music-agent/library.db"
+heartbeat_sec: 30
+probe_interval_sec: 300

@@ -1,0 +1,166 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import '../services/tunnel_client.dart';
+import 'stream_proxy_base.dart';
+
+StreamProxy createStreamProxy() => IoStreamProxy();
+
+/// 原生端流代理：监听 127.0.0.1 随机端口，把 `/stream/{id}` 的 Range 请求
+/// 经 DataChannel 隧道转发给本地 music-agent，并将响应流式写回播放器。
+class IoStreamProxy implements StreamProxy {
+  HttpServer? _server;
+  Future<TunnelClient?> Function()? _tunnelProvider;
+  String? _baseUrl;
+
+  @override
+  Future<void> start(Future<TunnelClient?> Function() tunnelProvider) async {
+    _tunnelProvider = tunnelProvider;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    _server = server;
+    _baseUrl = 'http://127.0.0.1:${server.port}';
+    server.listen((request) {
+      unawaited(_handle(request));
+    }, onError: (Object _) {});
+  }
+
+  @override
+  String streamUrl(String trackId) {
+    final base = _baseUrl;
+    if (base == null) {
+      throw StateError('流代理尚未启动');
+    }
+    return '$base/stream/${Uri.encodeComponent(trackId)}';
+  }
+
+  @override
+  Future<void> stop() async {
+    final server = _server;
+    _server = null;
+    _baseUrl = null;
+    _tunnelProvider = null;
+    if (server != null) {
+      await server.close(force: true);
+    }
+  }
+
+  Future<void> _handle(HttpRequest request) async {
+    final response = request.response;
+    try {
+      if (request.method != 'GET' && request.method != 'HEAD') {
+        response.statusCode = HttpStatus.methodNotAllowed;
+        await response.close();
+        return;
+      }
+      final path = request.uri.path;
+      if (!path.startsWith('/stream/')) {
+        response.statusCode = HttpStatus.notFound;
+        await response.close();
+        return;
+      }
+      final provider = _tunnelProvider;
+      if (provider == null) {
+        response.statusCode = HttpStatus.serviceUnavailable;
+        await response.close();
+        return;
+      }
+
+      TunnelClient? tunnel;
+      try {
+        tunnel = await provider();
+      } catch (_) {
+        tunnel = null;
+      }
+      if (tunnel == null) {
+        response.statusCode = HttpStatus.serviceUnavailable;
+        response.write('本地代理未连接');
+        await response.close();
+        return;
+      }
+
+      final headers = <String, String>{};
+      final range = request.headers.value(HttpHeaders.rangeHeader);
+      if (range != null && range.isNotEmpty) headers['range'] = range;
+      final ifNoneMatch = request.headers.value(HttpHeaders.ifNoneMatchHeader);
+      if (ifNoneMatch != null && ifNoneMatch.isNotEmpty) {
+        headers['if-none-match'] = ifNoneMatch;
+      }
+      final ifModifiedSince =
+          request.headers.value(HttpHeaders.ifModifiedSinceHeader);
+      if (ifModifiedSince != null && ifModifiedSince.isNotEmpty) {
+        headers['if-modified-since'] = ifModifiedSince;
+      }
+
+      TunnelResponse upstream;
+      try {
+        upstream = await tunnel.request(
+          request.method,
+          path,
+          headers: headers.isEmpty ? null : headers,
+        );
+      } catch (e) {
+        response.statusCode = HttpStatus.badGateway;
+        response.write('隧道请求失败: $e');
+        await response.close();
+        return;
+      }
+
+      response.statusCode = upstream.status;
+
+      const passthrough = <String>[
+        'content-type',
+        'content-range',
+        'accept-ranges',
+        'etag',
+        'last-modified',
+        'cache-control',
+      ];
+      for (final name in passthrough) {
+        final value = upstream.headers[name];
+        if (value != null && value.isNotEmpty) {
+          response.headers.set(name, value);
+        }
+      }
+      final contentLengthRaw = upstream.headers['content-length'];
+      if (contentLengthRaw != null &&
+          upstream.status != HttpStatus.noContent &&
+          upstream.status != HttpStatus.notModified) {
+        final length = int.tryParse(contentLengthRaw.trim());
+        if (length != null && length >= 0) {
+          response.contentLength = length;
+        }
+      }
+
+      if (request.method == 'HEAD' ||
+          upstream.status == HttpStatus.noContent ||
+          upstream.status == HttpStatus.notModified) {
+        upstream.cancel();
+        await response.close();
+        return;
+      }
+
+      try {
+        var pendingBytes = 0;
+        await for (final Uint8List chunk in upstream.body) {
+          response.add(chunk);
+          pendingBytes += chunk.length;
+          if (pendingBytes > 128 * 1024) {
+            await response.flush();
+            pendingBytes = 0;
+          }
+        }
+        await response.close();
+      } catch (_) {
+        upstream.cancel();
+        try {
+          await response.close();
+        } catch (_) {}
+      }
+    } catch (_) {
+      try {
+        await response.close();
+      } catch (_) {}
+    }
+  }
+}

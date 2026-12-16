@@ -1,0 +1,27 @@
+# 生产环境配置示例：复制为 /etc/music-server/config.yaml 并替换所有密钥
+listen: ":8080"
+# 方案 A：由 music-server 直接终止 TLS（需 HTTPS 证书）
+# tls_cert: "/etc/music-server/certs/fullchain.pem"
+# tls_key: "/etc/music-server/certs/privkey.pem"
+# 方案 B：本服务仅监听 127.0.0.1:8080，由 Nginx/Caddy 反向代理并终止 HTTPS/WSS
+jwt_secret: "请替换为 openssl rand -hex 32 生成的随机串"
+db_path: "/var/lib/music-server/catalog.db"
+token_ttl_sec: 604800
+session_ttl_sec: 600
+
+agents:
+  - id: "home-music"
+    token: "请替换为与 music-agent 一致的随机 token"
+
+users:
+  - username: "admin"
+    password: "请替换为强密码"
+
+turn:
+  enabled: true
+  host: "123.207.233.249"
+  port: 3478
+  tls_port: 5349
+  # 必须与 /etc/turnserver.conf 中 static-auth-secret 完全一致
+  shared_secret: "请替换为与 coturn static-auth-secret 一致的随机串"
+  credential_ttl_sec: 3600

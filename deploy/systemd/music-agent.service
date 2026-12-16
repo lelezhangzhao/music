@@ -1,0 +1,19 @@
+[Unit]
+Description=music-agent - 本地曲库 P2P 代理
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=music
+Group=music
+WorkingDirectory=/opt/music-agent
+ExecStart=/opt/music-agent/music-agent -config /etc/music-agent/config.yaml
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=true
+# 曲库目录可能位于用户主目录，此处不启用 ProtectHome
+
+[Install]
+WantedBy=multi-user.target

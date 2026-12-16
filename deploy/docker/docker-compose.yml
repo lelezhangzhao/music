@@ -1,0 +1,29 @@
+services:
+  music-server:
+    build:
+      context: ../../music-server
+      dockerfile: Dockerfile
+    image: music-server:latest
+    container_name: music-server
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      # 先复制 ../config/music-server.prod.example.yaml 为 ../config/music-server.yaml 并修改密钥
+      - ../config/music-server.yaml:/etc/music-server/config.yaml:ro
+      - music-server-data:/var/lib/music-server
+      # 如需 TLS 证书，取消下面这行注释并放入 deploy/coturn/certs/
+      # - ../coturn/certs:/etc/music-server/certs:ro
+
+  coturn:
+    image: coturn/coturn:4.6.2
+    container_name: coturn
+    restart: unless-stopped
+    network_mode: host
+    command: ["-c", "/etc/coturn/turnserver.conf"]
+    volumes:
+      - ../coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - ../coturn/certs:/etc/coturn/certs:ro
+
+volumes:
+  music-server-data:

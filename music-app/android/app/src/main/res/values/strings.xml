@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_description">本地曲库 4×1 播放控制小部件</string>
+    <string name="widget_default_title">本地曲库</string>
+    <string name="widget_default_artist">选择歌曲开始播放</string>
+    <string name="widget_default_time">--:--</string>
+    <string name="widget_cover">歌曲封面</string>
+    <string name="widget_prev">上一首</string>
+    <string name="widget_next">下一首</string>
+    <string name="widget_toggle">播放或暂停</string>
+    <string name="widget_open">打开本地曲库</string>
+</resources>
