@@ -1,0 +1,704 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../models/models.dart';
+import '../services/tunnel_client.dart';
+import 'audio_cache_base.dart';
+
+const String _limitPrefsKey = 'audio_cache_limit_bytes';
+const int _indexVersion = 1;
+
+/// 通过设置界面修改上限时的最低值，避免把缓存压到几乎不可用。
+const int _minLimitBytes = 256 * 1024 * 1024;
+
+/// 平台无关入口：原生端创建真实磁盘缓存并异步初始化。
+AudioCache createAudioCache() {
+  final cache = IoAudioCache();
+  unawaited(cache.ensureInitialized());
+  return cache;
+}
+
+/// 原生端本地音频缓存：
+///
+/// - 目录：`<应用支持目录>/audio_cache/`，文件放在 `files/<trackId>.<ext>`，
+///   索引与播放统计落在 `index.json`；
+/// - 播放时后台经 P2P 隧道把整首拉下来写入临时 `.part`，校验完整后原子转正；
+/// - `/stream/{id}` 命中缓存时由 [tryServe] 直接提供 HTTP Range 响应；
+/// - 超过上限时按「播放次数最少 → 最久未播放 → 最早缓存」淘汰。
+class IoAudioCache extends AudioCache {
+  IoAudioCache({
+    Directory? directory,
+    int? initialLimitBytes,
+  })  : _injectedDir = directory,
+        _injectedLimit = initialLimitBytes;
+
+  /// 仅测试注入用：指定缓存根目录 / 初始上限。
+  final Directory? _injectedDir;
+  final int? _injectedLimit;
+
+  Directory? _filesDir;
+  File? _indexFile;
+  SharedPreferences? _prefs;
+  bool _supported = false;
+  bool _initializing = false;
+  bool _disposed = false;
+  final Completer<void> _readyCompleter = Completer<void>();
+
+  int _limitBytes = defaultCacheLimitBytes;
+  int _usedBytes = 0;
+  int _epoch = 0;
+  String? _nowPlayingId;
+
+  final Map<String, CacheEntryInfo> _entries = <String, CacheEntryInfo>{};
+  final Map<String, TrackPlayStat> _stats = <String, TrackPlayStat>{};
+
+  final LinkedHashMap<String, Track> _queue =
+      LinkedHashMap<String, Track>();
+  final Map<String, Future<TunnelClient?> Function()> _providers =
+      <String, Future<TunnelClient?> Function()>{};
+  final Set<String> _scheduled = <String>{};
+  bool _pumping = false;
+  Future<void> _saveChain = Future<void>.value();
+
+  @override
+  bool get isSupported => _supported;
+
+  @override
+  CacheStats get stats => CacheStats(
+        usedBytes: _usedBytes,
+        limitBytes: _limitBytes,
+        entryCount: _entries.length,
+        supported: _supported,
+      );
+
+  /// 初始化：读取索引、校正文件、执行一次超限清理。
+  Future<void> ensureInitialized() async {
+    if (_initializing) {
+      await _readyCompleter.future;
+      return;
+    }
+    _initializing = true;
+    try {
+      final supportDir = _injectedDir ?? await getApplicationSupportDirectory();
+      try {
+        _prefs = await SharedPreferences.getInstance();
+      } catch (_) {
+        _prefs = null;
+      }
+      if (_injectedLimit != null) {
+        _limitBytes = _injectedLimit;
+      } else {
+        _limitBytes = _prefs?.getInt(_limitPrefsKey) ?? defaultCacheLimitBytes;
+        if (_limitBytes < _minLimitBytes) _limitBytes = _minLimitBytes;
+      }
+
+      final root = Directory('${supportDir.path}/audio_cache');
+      final filesDir = Directory('${root.path}/files');
+      await filesDir.create(recursive: true);
+      _filesDir = filesDir;
+      _indexFile = File('${root.path}/index.json');
+      _supported = true;
+
+      await _loadIndex();
+      await _reconcile();
+      await _enforceInternal();
+      debugPrint('audio cache initialized supported=$_supported '
+          'root=${root.path} limit=$_limitBytes '
+          'entries=${_entries.length} used=$_usedBytes');
+    } catch (e) {
+      debugPrint('audio cache init failed: $e');
+      _supported = false;
+      _filesDir = null;
+      _indexFile = null;
+    } finally {
+      _initializing = false;
+      if (!_readyCompleter.isCompleted) _readyCompleter.complete();
+      _notify();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 索引与落盘
+  // ---------------------------------------------------------------------------
+
+  Future<void> _loadIndex() async {
+    final indexFile = _indexFile;
+    if (indexFile == null) return;
+    try {
+      if (!await indexFile.exists()) return;
+      final raw = await indexFile.readAsString();
+      if (raw.trim().isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      final entriesRaw = decoded['entries'];
+      if (entriesRaw is Map) {
+        entriesRaw.forEach((key, value) {
+          if (value is Map) {
+            try {
+              _entries[key.toString()] =
+                  CacheEntryInfo.fromJson(value.cast<String, dynamic>());
+            } catch (_) {}
+          }
+        });
+      }
+      final statsRaw = decoded['stats'];
+      if (statsRaw is Map) {
+        statsRaw.forEach((key, value) {
+          if (value is Map) {
+            try {
+              _stats[key.toString()] =
+                  TrackPlayStat.fromJson(value.cast<String, dynamic>());
+            } catch (_) {}
+          }
+        });
+      }
+    } catch (e) {
+      debugPrint('audio cache load index failed: $e');
+    }
+  }
+
+  /// 启动对账：移除索引里已不存在的文件、删除孤儿文件与残留 .part。
+  Future<void> _reconcile() async {
+    final filesDir = _filesDir;
+    if (filesDir == null) return;
+    var changed = false;
+    final referenced = <String>{};
+    final invalid = <String>[];
+
+    for (final id in _entries.keys.toList()) {
+      final entry = _entries[id]!;
+      try {
+        final file = File('${filesDir.path}/${entry.file}');
+        if (entry.file.isEmpty || !await file.exists()) {
+          invalid.add(id);
+          continue;
+        }
+        final len = await file.length();
+        if (len != entry.size) {
+          _entries[id] = CacheEntryInfo(
+            file: entry.file,
+            size: len,
+            ext: entry.ext,
+            createdAt: entry.createdAt,
+            title: entry.title,
+            artist: entry.artist,
+          );
+          changed = true;
+        }
+        referenced.add(entry.file);
+      } catch (_) {
+        invalid.add(id);
+      }
+    }
+    for (final id in invalid) {
+      _entries.remove(id);
+      changed = true;
+    }
+
+    try {
+      await for (final entity in filesDir.list()) {
+        if (entity is! File) continue;
+        final segments = entity.uri.pathSegments;
+        final name = segments.isEmpty ? '' : segments.last;
+        if (name.endsWith('.part') || !referenced.contains(name)) {
+          try {
+            await entity.delete();
+            changed = true;
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+
+    _recomputeUsed();
+    if (changed) await _save();
+  }
+
+  void _recomputeUsed() {
+    var sum = 0;
+    for (final entry in _entries.values) {
+      sum += entry.size;
+    }
+    _usedBytes = sum;
+    if (_usedBytes < 0) _usedBytes = 0;
+  }
+
+  Future<void> _save() {
+    final next = _saveChain.then((_) => _writeIndex()).catchError((Object e) {
+      debugPrint('audio cache save failed: $e');
+    });
+    _saveChain = next;
+    return next;
+  }
+
+  Future<void> _writeIndex() async {
+    final indexFile = _indexFile;
+    if (indexFile == null || !_supported) return;
+    final payload = jsonEncode(<String, dynamic>{
+      'version': _indexVersion,
+      'entries': <String, dynamic>{
+        for (final e in _entries.entries) e.key: e.value.toJson(),
+      },
+      'stats': <String, dynamic>{
+        for (final s in _stats.entries) s.key: s.value.toJson(),
+      },
+    });
+    final tmp = File('${indexFile.path}.tmp');
+    try {
+      await tmp.writeAsString(payload, flush: true);
+      await tmp.rename(indexFile.path);
+    } catch (e) {
+      debugPrint('audio cache write index failed: $e');
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 播放统计与后台缓存
+  // ---------------------------------------------------------------------------
+
+  @override
+  void setNowPlaying(String? trackId) {
+    _nowPlayingId = trackId;
+  }
+
+  @override
+  void recordPlayback(
+    Track track,
+    Future<TunnelClient?> Function() tunnelProvider,
+  ) {
+    unawaited(() async {
+      await _readyCompleter.future;
+      if (!_supported) return;
+      final stat = _stats[track.id] ??= TrackPlayStat();
+      stat.playCount += 1;
+      stat.lastPlayedAt = DateTime.now().millisecondsSinceEpoch;
+      unawaited(_save());
+      _enqueue(track, tunnelProvider);
+    }());
+  }
+
+  void _enqueue(Track track, Future<TunnelClient?> Function() tunnelProvider) {
+    if (_entries.containsKey(track.id)) return;
+    if (_scheduled.contains(track.id)) return;
+    _scheduled.add(track.id);
+    _queue[track.id] = track;
+    _providers[track.id] = tunnelProvider;
+    unawaited(_pump());
+  }
+
+  Future<void> _pump() async {
+    if (_pumping) return;
+    _pumping = true;
+    try {
+      while (_queue.isNotEmpty) {
+        final id = _queue.keys.first;
+        final track = _queue.remove(id)!;
+        final provider = _providers.remove(id);
+        try {
+          if (provider != null) {
+            await _download(track, provider);
+          }
+        } catch (e) {
+          debugPrint('audio cache download failed ${track.id}: $e');
+        } finally {
+          _scheduled.remove(id);
+        }
+      }
+    } finally {
+      _pumping = false;
+    }
+  }
+
+  Future<void> _download(
+    Track track,
+    Future<TunnelClient?> Function() tunnelProvider,
+  ) async {
+    if (!_supported) return;
+    if (_entries.containsKey(track.id)) return;
+    final filesDir = _filesDir;
+    if (filesDir == null) return;
+    final epoch = _epoch;
+
+    // 按元数据大小预估并预先腾出空间
+    if (track.size > 0 && track.size <= _limitBytes) {
+      await _makeRoomFor(track.size, protectId: track.id);
+    }
+
+    TunnelClient? tunnel;
+    try {
+      tunnel = await tunnelProvider();
+    } catch (_) {
+      tunnel = null;
+    }
+    if (tunnel == null || tunnel.isClosed) return;
+
+    TunnelResponse response;
+    try {
+      response = await tunnel.request(
+        'GET',
+        '/stream/${Uri.encodeComponent(track.id)}',
+      );
+    } catch (_) {
+      return;
+    }
+    if (response.status != 200) {
+      response.cancel();
+      return;
+    }
+    final expected =
+        int.tryParse((response.headers['content-length'] ?? '').trim());
+    if (expected != null && expected <= 0) {
+      response.cancel();
+      return;
+    }
+    if (expected != null && expected > _limitBytes) {
+      // 单曲比整个缓存上限还大，缓存无意义
+      response.cancel();
+      return;
+    }
+
+    final safeId = _safeId(track.id);
+    final tmp = File('${filesDir.path}/$safeId.part');
+    var written = 0;
+    var overflow = false;
+    IOSink? sink;
+    try {
+      sink = tmp.openWrite();
+      await for (final chunk in response.body) {
+        written += chunk.length;
+        if (written > _limitBytes) {
+          overflow = true;
+          response.cancel();
+          break;
+        }
+        sink.add(chunk);
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+    } catch (_) {
+      try {
+        response.cancel();
+      } catch (_) {}
+      if (sink != null) {
+        try {
+          await sink.close();
+        } catch (_) {}
+      }
+      await _deleteIfExists(tmp);
+      return;
+    }
+
+    if (overflow || epoch != _epoch) {
+      await _deleteIfExists(tmp);
+      return;
+    }
+    if (written <= 0 || (expected != null && written != expected)) {
+      await _deleteIfExists(tmp);
+      return;
+    }
+
+    final fileName = '$safeId.${_safeExt(track.ext)}';
+    try {
+      final dest = File('${filesDir.path}/$fileName');
+      if (await dest.exists()) await dest.delete();
+      await tmp.rename(dest.path);
+
+      final old = _entries.remove(track.id);
+      if (old != null) _usedBytes -= old.size;
+      _entries[track.id] = CacheEntryInfo(
+        file: fileName,
+        size: written,
+        ext: track.ext,
+        createdAt: DateTime.now().millisecondsSinceEpoch,
+        title: track.title,
+        artist: track.artist,
+      );
+      _usedBytes += written;
+      if (_usedBytes < 0) _usedBytes = 0;
+      await _save();
+      await _enforceInternal();
+      _notify();
+      debugPrint('audio cache stored ${track.id} size=$written');
+    } catch (e) {
+      await _deleteIfExists(tmp);
+      debugPrint('audio cache store failed ${track.id}: $e');
+    }
+  }
+
+  Future<void> _deleteIfExists(File file) async {
+    try {
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
+  }
+
+  // ---------------------------------------------------------------------------
+  // 容量管理与淘汰
+  // ---------------------------------------------------------------------------
+
+  @override
+  Future<void> setLimitBytes(int bytes) async {
+    await _readyCompleter.future;
+    var clamped = bytes;
+    if (clamped < _minLimitBytes) clamped = _minLimitBytes;
+    _limitBytes = clamped;
+    try {
+      await _prefs?.setInt(_limitPrefsKey, clamped);
+    } catch (_) {}
+    if (_supported) await _enforceInternal();
+    _notify();
+  }
+
+  @override
+  Future<int> enforceLimit() async {
+    await _readyCompleter.future;
+    return _enforceInternal();
+  }
+
+  Future<int> _enforceInternal() async {
+    if (!_supported || _usedBytes <= _limitBytes) return 0;
+    final protect = <String>{
+      if (_nowPlayingId != null) _nowPlayingId!,
+    };
+    final order = computeEvictionOrder(_entries, _stats, protect: protect);
+    var removed = 0;
+    for (final id in order) {
+      if (_usedBytes <= _limitBytes) break;
+      final entry = _entries[id];
+      if (entry == null) continue;
+      await _deleteEntry(id, entry);
+      removed++;
+      final stat = _stats[id];
+      debugPrint('audio cache evicted $id '
+          '(plays=${stat?.playCount ?? 0} '
+          'last=${stat?.lastPlayedAt ?? 0} size=${entry.size})');
+    }
+    if (removed > 0) {
+      await _save();
+      _notify();
+    }
+    return removed;
+  }
+
+  /// 缓存新歌前腾空间：按同一淘汰规则删到「已用 + 新增 <= 上限」。
+  Future<void> _makeRoomFor(int incomingSize, {String? protectId}) async {
+    if (incomingSize <= 0) return;
+    if (_usedBytes + incomingSize <= _limitBytes) return;
+    final protect = <String>{
+      if (_nowPlayingId != null) _nowPlayingId!,
+      if (protectId != null) protectId,
+    };
+    final order = computeEvictionOrder(_entries, _stats, protect: protect);
+    var removed = 0;
+    for (final id in order) {
+      if (_usedBytes + incomingSize <= _limitBytes) break;
+      final entry = _entries[id];
+      if (entry == null) continue;
+      await _deleteEntry(id, entry);
+      removed++;
+    }
+    if (removed > 0) {
+      await _save();
+      _notify();
+    }
+  }
+
+  Future<void> _deleteEntry(String id, CacheEntryInfo entry) async {
+    _entries.remove(id);
+    _usedBytes -= entry.size;
+    if (_usedBytes < 0) _usedBytes = 0;
+    final filesDir = _filesDir;
+    if (filesDir == null) return;
+    try {
+      final file = File('${filesDir.path}/${entry.file}');
+      if (await file.exists()) await file.delete();
+    } catch (e) {
+      debugPrint('audio cache delete file failed ${entry.file}: $e');
+    }
+  }
+
+  @override
+  Future<void> clear() async {
+    await _readyCompleter.future;
+    if (!_supported) return;
+    _epoch++;
+    _queue.clear();
+    _providers.clear();
+    _scheduled.clear();
+    final filesDir = _filesDir;
+    if (filesDir != null) {
+      try {
+        await for (final entity in filesDir.list()) {
+          if (entity is! File) continue;
+          try {
+            await entity.delete();
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+    _entries.clear();
+    _usedBytes = 0;
+    await _save();
+    _notify();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 缓存命中：直接以本地文件响应 Range 请求
+  // ---------------------------------------------------------------------------
+
+  /// 若 [trackId] 有完整缓存则直接写响应并返回 true；未命中返回 false。
+  ///
+  /// 所有可能在写响应头之前失败的步骤都会返回 false，交由上层走隧道；
+  /// 一旦开始写响应，异常都在内部消化并返回 true。
+  Future<bool> tryServe(HttpRequest request, String trackId) async {
+    await _readyCompleter.future;
+    if (!_supported) return false;
+    final entry = _entries[trackId];
+    if (entry == null) return false;
+    final filesDir = _filesDir;
+    if (filesDir == null) return false;
+    final file = File('${filesDir.path}/${entry.file}');
+    int total;
+    try {
+      if (!await file.exists()) return false;
+      total = await file.length();
+    } catch (_) {
+      return false;
+    }
+    if (total <= 0) return false;
+    try {
+      await _serveFileRange(request, file, total, entry.ext);
+    } catch (_) {
+      try {
+        await request.response.close();
+      } catch (_) {}
+    }
+    return true;
+  }
+
+  Future<void> _serveFileRange(
+    HttpRequest request,
+    File file,
+    int total,
+    String ext,
+  ) async {
+    final response = request.response;
+    response.headers.set('content-type', _contentType(ext));
+    response.headers.set('accept-ranges', 'bytes');
+    response.headers.set('cache-control', 'private, max-age=3600');
+
+    var start = 0;
+    var end = total - 1;
+    var partial = false;
+    final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
+    if (rangeHeader != null && rangeHeader.trim().isNotEmpty) {
+      final spec = _parseRange(rangeHeader, total);
+      if (spec == null) {
+        response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+        response.headers.set('content-range', 'bytes */$total');
+        await response.close();
+        return;
+      }
+      if (spec.partial) {
+        start = spec.start;
+        end = spec.end;
+        partial = true;
+      }
+    }
+    final length = end - start + 1;
+    if (partial) {
+      response.statusCode = HttpStatus.partialContent;
+      response.headers.set('content-range', 'bytes $start-$end/$total');
+    } else {
+      response.statusCode = HttpStatus.ok;
+    }
+    response.contentLength = length;
+    if (request.method == 'HEAD') {
+      await response.close();
+      return;
+    }
+    await response.addStream(file.openRead(start, end + 1));
+    await response.close();
+  }
+
+  _RangeSpec? _parseRange(String header, int total) {
+    final value = header.trim();
+    if (!value.toLowerCase().startsWith('bytes=')) {
+      // 不认识的单位按 RFC 忽略 Range，返回完整内容
+      return _RangeSpec(0, total - 1, false);
+    }
+    final first = value.substring(6).split(',').first.trim();
+    final dash = first.indexOf('-');
+    if (dash < 0) return null;
+    final startPart = first.substring(0, dash).trim();
+    final endPart = first.substring(dash + 1).trim();
+    if (startPart.isEmpty) {
+      // 后缀范围：bytes=-N
+      final suffix = int.tryParse(endPart);
+      if (suffix == null || suffix <= 0) return null;
+      final start = suffix >= total ? 0 : total - suffix;
+      return _RangeSpec(start, total - 1, true);
+    }
+    final start = int.tryParse(startPart);
+    if (start == null || start < 0 || start >= total) return null;
+    var end = total - 1;
+    if (endPart.isNotEmpty) {
+      final parsedEnd = int.tryParse(endPart);
+      if (parsedEnd == null) return null;
+      end = parsedEnd >= total ? total - 1 : parsedEnd;
+      if (end < start) return null;
+    }
+    return _RangeSpec(start, end, true);
+  }
+
+  static String _contentType(String ext) {
+    switch (ext.trim().toLowerCase().replaceFirst('.', '')) {
+      case 'mp3':
+        return 'audio/mpeg';
+      case 'flac':
+        return 'audio/flac';
+      case 'wav':
+        return 'audio/wav';
+      case 'aac':
+        return 'audio/aac';
+      case 'm4a':
+        return 'audio/mp4';
+      case 'ogg':
+        return 'audio/ogg';
+      default:
+        return 'application/octet-stream';
+    }
+  }
+
+  static String _safeId(String id) =>
+      id.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+
+  static String _safeExt(String ext) {
+    final cleaned =
+        ext.trim().toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+    return cleaned.isEmpty ? 'audio' : cleaned;
+  }
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+}
+
+class _RangeSpec {
+  const _RangeSpec(this.start, this.end, this.partial);
+
+  final int start;
+  final int end;
+  final bool partial;
+}

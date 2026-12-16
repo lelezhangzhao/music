@@ -1,0 +1,127 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:music_app/cache/audio_cache_base.dart';
+import 'package:music_app/cache/audio_cache_io.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('淘汰顺序：播放次数少的先删，其次最久未播放（时间最老）', () {
+    final entries = <String, CacheEntryInfo>{
+      'a': const CacheEntryInfo(
+          file: 'a.mp3', size: 10, ext: 'mp3', createdAt: 1),
+      'b': const CacheEntryInfo(
+          file: 'b.mp3', size: 10, ext: 'mp3', createdAt: 2),
+      'c': const CacheEntryInfo(
+          file: 'c.mp3', size: 10, ext: 'mp3', createdAt: 3),
+      'd': const CacheEntryInfo(
+          file: 'd.mp3', size: 10, ext: 'mp3', createdAt: 4),
+    };
+    final stats = <String, TrackPlayStat>{
+      'a': TrackPlayStat(playCount: 1, lastPlayedAt: 100), // 次数最少且最老
+      'b': TrackPlayStat(playCount: 1, lastPlayedAt: 200), // 次数相同但更新
+      'c': TrackPlayStat(playCount: 2, lastPlayedAt: 50), // 次数多但很老
+      'd': TrackPlayStat(playCount: 5, lastPlayedAt: 10), // 次数最多
+    };
+    expect(computeEvictionOrder(entries, stats), ['a', 'b', 'c', 'd']);
+    expect(
+      computeEvictionOrder(entries, stats, protect: {'a'}),
+      ['b', 'c', 'd'],
+    );
+  });
+
+  test('初始化时超过上限：按规则淘汰并保护正在播放的歌曲', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final filesDir = Directory('${tmp.path}/audio_cache/files');
+    await filesDir.create(recursive: true);
+    for (final id in ['a', 'b', 'c', 'd']) {
+      await File('${filesDir.path}/$id.mp3')
+          .writeAsBytes(List<int>.filled(200, 1));
+    }
+    final index = <String, dynamic>{
+      'version': 1,
+      'entries': {
+        'a': {'file': 'a.mp3', 'size': 200, 'ext': 'mp3', 'created_at': 1},
+        'b': {'file': 'b.mp3', 'size': 200, 'ext': 'mp3', 'created_at': 2},
+        'c': {'file': 'c.mp3', 'size': 200, 'ext': 'mp3', 'created_at': 3},
+        'd': {'file': 'd.mp3', 'size': 200, 'ext': 'mp3', 'created_at': 4},
+      },
+      'stats': {
+        'a': {'play_count': 1, 'last_played_at': 100},
+        'b': {'play_count': 1, 'last_played_at': 200},
+        'c': {'play_count': 3, 'last_played_at': 50},
+        'd': {'play_count': 2, 'last_played_at': 10},
+      },
+    };
+    await File('${tmp.path}/audio_cache/index.json')
+        .writeAsString(jsonEncode(index));
+
+    // 上限 400 字节，仅能容纳 2 首；当前播放 'd' 受保护
+    final cache = IoAudioCache(directory: tmp, initialLimitBytes: 400);
+    cache.setNowPlaying('d');
+    await cache.ensureInitialized();
+
+    // 淘汰序：a(1 次,100) → b(1 次,200) → c(3 次,50)；d 受保护
+    expect(cache.isSupported, isTrue);
+    expect(cache.stats.entryCount, 2);
+    expect(cache.stats.usedBytes, 400);
+    expect(await File('${filesDir.path}/a.mp3').exists(), isFalse);
+    expect(await File('${filesDir.path}/b.mp3').exists(), isFalse);
+    expect(await File('${filesDir.path}/c.mp3').exists(), isTrue);
+    expect(await File('${filesDir.path}/d.mp3').exists(), isTrue);
+
+    // 索引已同步落盘，播放统计全部保留
+    final saved = jsonDecode(
+      await File('${tmp.path}/audio_cache/index.json').readAsString(),
+    ) as Map<String, dynamic>;
+    expect((saved['entries'] as Map).keys.toSet(), {'c', 'd'});
+    expect((saved['stats'] as Map).length, 4);
+  });
+
+  test('启动对账：清理孤儿文件与残留 .part 文件', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final filesDir = Directory('${tmp.path}/audio_cache/files');
+    await filesDir.create(recursive: true);
+    await File('${filesDir.path}/c.mp3')
+        .writeAsBytes(List<int>.filled(120, 1));
+    await File('${filesDir.path}/orphan.mp3')
+        .writeAsBytes(List<int>.filled(50, 1));
+    await File('${filesDir.path}/broken.part')
+        .writeAsBytes(List<int>.filled(30, 1));
+    final index = <String, dynamic>{
+      'version': 1,
+      'entries': {
+        'c': {'file': 'c.mp3', 'size': 999, 'ext': 'mp3', 'created_at': 3},
+        'gone': {'file': 'gone.mp3', 'size': 200, 'ext': 'mp3', 'created_at': 1},
+      },
+      'stats': {'c': {'play_count': 1, 'last_played_at': 10}},
+    };
+    await File('${tmp.path}/audio_cache/index.json')
+        .writeAsString(jsonEncode(index));
+
+    final cache = IoAudioCache(directory: tmp);
+    await cache.ensureInitialized();
+
+    expect(cache.isSupported, isTrue);
+    expect(cache.stats.entryCount, 1);
+    expect(cache.stats.usedBytes, 120); // 以真实文件大小校正
+    expect(await File('${filesDir.path}/c.mp3').exists(), isTrue);
+    expect(await File('${filesDir.path}/orphan.mp3').exists(), isFalse);
+    expect(await File('${filesDir.path}/broken.part').exists(), isFalse);
+  });
+}

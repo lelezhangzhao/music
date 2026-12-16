@@ -1,7 +1,8 @@
+import '../cache/audio_cache.dart';
 import '../services/tunnel_client.dart';
 import 'stream_proxy_base.dart';
 
-StreamProxy createStreamProxy() => _UnsupportedStreamProxy();
+StreamProxy createStreamProxy({AudioCache? cache}) => _UnsupportedStreamProxy();
 
 class _UnsupportedStreamProxy implements StreamProxy {
   @override

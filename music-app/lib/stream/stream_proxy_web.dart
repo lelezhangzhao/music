@@ -6,10 +6,11 @@ import 'dart:typed_data';
 
 import 'package:web/web.dart' as web;
 
+import '../cache/audio_cache.dart';
 import '../services/tunnel_client.dart';
 import 'stream_proxy_base.dart';
 
-StreamProxy createStreamProxy() => WebStreamProxy();
+StreamProxy createStreamProxy({AudioCache? cache}) => WebStreamProxy();
 
 @JS('__musicStreamHead')
 external void _jsStreamHead(JSString reqId, JSNumber status, JSString headersJson);

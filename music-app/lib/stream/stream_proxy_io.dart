@@ -2,14 +2,21 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../cache/audio_cache.dart';
+import '../cache/audio_cache_io.dart';
 import '../services/tunnel_client.dart';
 import 'stream_proxy_base.dart';
 
-StreamProxy createStreamProxy() => IoStreamProxy();
+StreamProxy createStreamProxy({AudioCache? cache}) =>
+    IoStreamProxy(cache: cache is IoAudioCache ? cache : null);
 
 /// 原生端流代理：监听 127.0.0.1 随机端口，把 `/stream/{id}` 的 Range 请求
 /// 经 DataChannel 隧道转发给本地 music-agent，并将响应流式写回播放器。
+/// 已命中本地缓存时直接由本地文件提供，不再走隧道。
 class IoStreamProxy implements StreamProxy {
+  IoStreamProxy({IoAudioCache? cache}) : _cache = cache;
+
+  final IoAudioCache? _cache;
   HttpServer? _server;
   Future<TunnelClient?> Function()? _tunnelProvider;
   String? _baseUrl;
@@ -58,6 +65,19 @@ class IoStreamProxy implements StreamProxy {
         response.statusCode = HttpStatus.notFound;
         await response.close();
         return;
+      }
+      final cache = _cache;
+      if (cache != null) {
+        final trackId = Uri.decodeComponent(path.substring('/stream/'.length));
+        try {
+          if (await cache.tryServe(request, trackId)) return;
+        } catch (_) {
+          // 本地缓存路径异常时直接结束本次请求，避免响应被重复写入
+          try {
+            await response.close();
+          } catch (_) {}
+          return;
+        }
       }
       final provider = _tunnelProvider;
       if (provider == null) {

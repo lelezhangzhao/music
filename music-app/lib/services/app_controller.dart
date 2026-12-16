@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../cache/audio_cache.dart';
 import '../models/models.dart';
 import '../stream/stream_proxy.dart';
 import 'api_client.dart';
@@ -22,6 +23,7 @@ class AppController extends ChangeNotifier {
   ConnectionManager? connection;
   StreamProxy? proxy;
   PlayerController? player;
+  AudioCache? audioCache;
   int sessionKey = 0;
 
   final Map<String, Track> favorites = <String, Track>{};
@@ -34,6 +36,8 @@ class AppController extends ChangeNotifier {
 
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
+    // 本地音频缓存跨账号共享（设备级），只创建一次
+    audioCache ??= createAudioCache();
     final savedServer = _prefs?.getString('server_url');
     final savedToken = _prefs?.getString('token');
     final savedUser = _prefs?.getString('username');
@@ -99,13 +103,14 @@ class AppController extends ChangeNotifier {
     _loadFavorites(client.baseUrl, user);
 
     final manager = ConnectionManager(api: client);
-    final streamProxy = createStreamProxy();
+    final streamProxy = createStreamProxy(cache: audioCache);
     final proxyReady = streamProxy.start(manager.ensureTunnel);
     unawaited(proxyReady.then((_) {}, onError: (Object _) {}));
     final playerController = PlayerController(
       connection: manager,
       proxy: streamProxy,
       proxyReady: proxyReady,
+      cache: audioCache,
     );
 
     connection = manager;

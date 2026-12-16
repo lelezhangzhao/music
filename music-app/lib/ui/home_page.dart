@@ -8,6 +8,7 @@ import '../services/app_controller.dart';
 import '../services/connection_manager.dart';
 import '../services/p2p_connection.dart';
 import '../services/player_controller.dart';
+import 'cache_sheet.dart';
 import 'filter_sheet.dart';
 import 'player_bar.dart';
 import 'tag_editor_sheet.dart';
@@ -311,6 +312,10 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  Future<void> _openCacheSheet() async {
+    await showCacheSheet(context, controller: widget.controller);
+  }
+
   Future<void> _confirmLogout() async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -432,6 +437,14 @@ class _HomePageState extends State<HomePage> {
             ),
           ),
           _ConnectionPill(connection: connection),
+          IconButton(
+            tooltip: '缓存设置',
+            onPressed: _openCacheSheet,
+            icon: const Icon(
+              Icons.sd_storage_rounded,
+              color: AppColors.textSecondary,
+            ),
+          ),
           IconButton(
             tooltip: '刷新曲库 / 重连',
             onPressed: _refresh,

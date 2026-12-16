@@ -1,8 +1,9 @@
 import 'dart:async';
 
-import 'package:audioplayers/audioplayers.dart';
+import 'package:audioplayers/audioplayers.dart' hide AudioCache;
 import 'package:flutter/foundation.dart';
 
+import '../cache/audio_cache.dart';
 import '../models/models.dart';
 import '../stream/stream_proxy.dart';
 import 'connection_manager.dart';
@@ -14,6 +15,7 @@ class PlayerController extends ChangeNotifier {
     required this.connection,
     required this.proxy,
     required this.proxyReady,
+    this.cache,
   }) {
     _posSub = _player.onPositionChanged.listen((p) {
       if (_disposed) return;
@@ -44,6 +46,7 @@ class PlayerController extends ChangeNotifier {
   final ConnectionManager connection;
   final StreamProxy proxy;
   final Future<void> proxyReady;
+  final AudioCache? cache;
 
   final AudioPlayer _player = AudioPlayer();
 
@@ -153,6 +156,7 @@ class PlayerController extends ChangeNotifier {
     final track = queue[queueIndex];
     final seq = ++_playSequence;
     current = track;
+    cache?.setNowPlaying(track.id);
     error = null;
     loading = true;
     position = Duration.zero;
@@ -178,6 +182,8 @@ class PlayerController extends ChangeNotifier {
       if (_disposed || seq != _playSequence) return;
       loading = false;
       notifyListeners();
+      // 记录播放次数/时间，并在后台把这首歌缓存到本机（下次直接本地播放）
+      cache?.recordPlayback(track, connection.ensureTunnel);
     } catch (e) {
       if (_disposed || seq != _playSequence) return;
       loading = false;

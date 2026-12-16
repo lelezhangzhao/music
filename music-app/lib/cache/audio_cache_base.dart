@@ -1,0 +1,133 @@
+import 'package:flutter/foundation.dart';
+
+import '../models/models.dart';
+import '../services/tunnel_client.dart';
+
+/// 默认本地缓存上限：50 GB。
+const int defaultCacheLimitBytes = 50 * 1024 * 1024 * 1024;
+
+/// 单条缓存记录的元数据（序列化到 audio_cache/index.json）。
+class CacheEntryInfo {
+  const CacheEntryInfo({
+    required this.file,
+    required this.size,
+    required this.ext,
+    required this.createdAt,
+    this.title = '',
+    this.artist = '',
+  });
+
+  final String file;
+  final int size;
+  final String ext;
+  final int createdAt;
+  final String title;
+  final String artist;
+
+  factory CacheEntryInfo.fromJson(Map<String, dynamic> json) => CacheEntryInfo(
+        file: (json['file'] ?? '').toString(),
+        size: (json['size'] as num?)?.toInt() ?? 0,
+        ext: (json['ext'] ?? '').toString(),
+        createdAt: (json['created_at'] as num?)?.toInt() ?? 0,
+        title: (json['title'] ?? '').toString(),
+        artist: (json['artist'] ?? '').toString(),
+      );
+
+  Map<String, dynamic> toJson() => {
+        'file': file,
+        'size': size,
+        'ext': ext,
+        'created_at': createdAt,
+        'title': title,
+        'artist': artist,
+      };
+}
+
+/// 单曲播放统计：播放次数与最近一次播放时间（毫秒时间戳）。
+class TrackPlayStat {
+  TrackPlayStat({this.playCount = 0, this.lastPlayedAt = 0});
+
+  int playCount;
+  int lastPlayedAt;
+
+  factory TrackPlayStat.fromJson(Map<String, dynamic> json) => TrackPlayStat(
+        playCount: (json['play_count'] as num?)?.toInt() ?? 0,
+        lastPlayedAt: (json['last_played_at'] as num?)?.toInt() ?? 0,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'play_count': playCount,
+        'last_played_at': lastPlayedAt,
+      };
+}
+
+/// 计算超出上限时的默认淘汰顺序：
+/// 1. 播放次数少的先删；
+/// 2. 播放次数相同时，最久未播放（时间最老）的先删；
+/// 3. 仍相同则最早缓存进本地的先删。
+List<String> computeEvictionOrder(
+  Map<String, CacheEntryInfo> entries,
+  Map<String, TrackPlayStat> stats, {
+  Set<String> protect = const <String>{},
+}) {
+  final ids = entries.keys.where((id) => !protect.contains(id)).toList();
+  ids.sort((a, b) {
+    final sa = stats[a];
+    final sb = stats[b];
+    final pa = sa?.playCount ?? 0;
+    final pb = sb?.playCount ?? 0;
+    if (pa != pb) return pa.compareTo(pb);
+    final la = sa?.lastPlayedAt ?? 0;
+    final lb = sb?.lastPlayedAt ?? 0;
+    if (la != lb) return la.compareTo(lb);
+    final ca = entries[a]!.createdAt;
+    final cb = entries[b]!.createdAt;
+    if (ca != cb) return ca.compareTo(cb);
+    return a.compareTo(b);
+  });
+  return ids;
+}
+
+/// 缓存用量统计（供设置界面展示）。
+class CacheStats {
+  const CacheStats({
+    required this.usedBytes,
+    required this.limitBytes,
+    required this.entryCount,
+    required this.supported,
+  });
+
+  final int usedBytes;
+  final int limitBytes;
+  final int entryCount;
+  final bool supported;
+}
+
+/// 本地音频缓存抽象。
+///
+/// - 播放过的歌曲在后台缓存到本机磁盘，再次播放直接由本地文件提供；
+/// - 超过容量上限时按 [computeEvictionOrder] 的规则自动淘汰旧歌；
+/// - Web 等无本地磁盘的平台为 no-op 实现（supported = false）。
+abstract class AudioCache extends ChangeNotifier {
+  bool get isSupported;
+
+  CacheStats get stats;
+
+  /// 记录一次播放（次数 +1、更新最近播放时间）并触发后台缓存。
+  void recordPlayback(
+    Track track,
+    Future<TunnelClient?> Function() tunnelProvider,
+  );
+
+  /// 设置当前正在播放的曲目，淘汰时保护不被删除。
+  void setNowPlaying(String? trackId);
+
+  /// 修改最大缓存上限（字节），立即按新上限清理并持久化。
+  Future<void> setLimitBytes(int bytes);
+
+  /// 按当前上限执行一次淘汰，返回删除的歌曲数。
+  Future<int> enforceLimit();
+
+  /// 删除全部缓存文件（保留播放统计）。
+  Future<void> clear();
+}
