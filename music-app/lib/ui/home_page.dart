@@ -566,6 +566,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ),
           PopupMenuButton<String>(
             tooltip: '更多',
+            position: PopupMenuPosition.under,
+            offset: const Offset(0, 6),
             color: AppColors.surfaceHigh,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(12),
