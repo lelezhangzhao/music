@@ -42,13 +42,16 @@ class StreamKeepAliveService : Service() {
             if (manager.getNotificationChannel(CHANNEL_ID) == null) {
                 val channel = NotificationChannel(
                     CHANNEL_ID,
-                    "本地曲库流代理",
-                    NotificationManager.IMPORTANCE_LOW,
+                    "本地曲库后台保活",
+                    NotificationManager.IMPORTANCE_MIN,
                 )
-                channel.description = "Poweramp 等本地播放器播放本地曲库时保持 App 在线"
+                channel.description = "静默保持本机流代理运行，供 Poweramp 等外部播放器访问"
                 channel.setShowBadge(false)
+                channel.setSound(null, null)
                 manager.createNotificationChannel(channel)
             }
+            // 清理旧渠道，确保已安装设备也应用最低重要级别。
+            manager.deleteNotificationChannel(LEGACY_CHANNEL_ID)
         }
         val openIntent = Intent(ctx, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -60,19 +63,21 @@ class StreamKeepAliveService : Service() {
             Notification.Builder(ctx, CHANNEL_ID)
         } else {
             @Suppress("DEPRECATION")
-            Notification.Builder(ctx)
+            Notification.Builder(ctx).setPriority(Notification.PRIORITY_MIN)
         }
         return builder
-            .setContentTitle("本地曲库流代理运行中")
-            .setContentText("Poweramp 等播放器可通过本机流代理播放")
+            .setContentTitle("本地曲库后台保活")
+            .setContentText("正在保持本机流代理运行，播放不中断")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(pending)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .build()
     }
 
     companion object {
-        private const val CHANNEL_ID = "stream_keep_alive"
+        private const val CHANNEL_ID = "stream_keep_alive_v2"
+        private const val LEGACY_CHANNEL_ID = "stream_keep_alive"
         private const val NOTIFICATION_ID = 47201
 
         fun start(context: Context) {

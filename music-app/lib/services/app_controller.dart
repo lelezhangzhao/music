@@ -91,25 +91,32 @@ class AppController extends ChangeNotifier {
         savedUser != null &&
         savedUser.isNotEmpty) {
       final client = ApiClient(savedServer)..token = savedToken;
-      var tokenValid = true;
-      try {
-        await client.agents();
-      } on ApiException catch (e) {
-        if (e.status == 401) {
-          tokenValid = false;
-        }
-      } catch (_) {
-        // 服务器暂时不可达时保留本地登录态，进入首页后自动重连
-      }
-      if (tokenValid) {
-        await _activate(client, savedUser);
-      } else {
-        await _prefs?.remove('token');
-        client.close();
-      }
+      // 先用本地登录态立即进入首页，避免服务器不可达时 Splash 阻塞在 10s 超时上；
+      // token 在后台异步校验，仅明确 401 时清会话。
+      await _activate(client, savedUser);
+      initializing = false;
+      _notify();
+      unawaited(_validateRestoredSession(client));
+      return;
     }
     initializing = false;
     _notify();
+  }
+
+  /// 后台校验恢复的登录态：只有明确返回 401 才清理会话，网络异常保留本地登录。
+  Future<void> _validateRestoredSession(ApiClient client) async {
+    try {
+      await client.agents();
+    } on ApiException catch (e) {
+      if (e.status != 401) return;
+      if (_disposed || api != client) return; // 会话已切换/退出，忽略旧校验结果
+      await _prefs?.remove('token');
+      if (_disposed || api != client) return;
+      _disposeSession();
+      _notify();
+    } catch (_) {
+      // 服务器暂时不可达时保留本地登录态，进入首页后自动重连
+    }
   }
 
   Future<void> login({

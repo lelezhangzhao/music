@@ -27,6 +27,12 @@ const Duration _tunnelTimeout = Duration(seconds: 15);
 const Duration _requestTimeout = Duration(seconds: 30);
 const Duration _chunkIdleTimeout = Duration(seconds: 30);
 
+/// index.json 写入防抖：播放统计短时间连续变化时合并为一次落盘。
+const Duration _saveDebounce = Duration(milliseconds: 500);
+
+/// 播放统计保留的最大条目数（按最近播放时间保留最新），避免 index.json 无限增长。
+const int _maxStatsEntries = 200;
+
 /// 平台无关入口：原生端创建真实磁盘缓存并异步初始化。
 AudioCache createAudioCache() {
   final cache = IoAudioCache();
@@ -82,6 +88,7 @@ class IoAudioCache extends AudioCache {
   final Set<String> _scheduled = <String>{};
   bool _pumping = false;
   Future<void> _saveChain = Future<void>.value();
+  Timer? _saveTimer;
 
   @override
   bool get isSupported => _supported;
@@ -325,6 +332,7 @@ class IoAudioCache extends AudioCache {
           }
         });
       }
+      _trimStats();
     } catch (e) {
       debugPrint('audio cache load index failed: $e');
     }
@@ -430,11 +438,34 @@ class IoAudioCache extends AudioCache {
   }
 
   Future<void> _save() {
+    _saveTimer?.cancel();
+    _saveTimer = null;
     final next = _saveChain.then((_) => _writeIndex()).catchError((Object e) {
       debugPrint('audio cache save failed: $e');
     });
     _saveChain = next;
     return next;
+  }
+
+  /// 延迟合并写入索引（主要用于高频的播放统计更新）。
+  void _scheduleSave() {
+    if (_disposed || !_supported) return;
+    if (_saveTimer?.isActive ?? false) return;
+    _saveTimer = Timer(_saveDebounce, () {
+      _saveTimer = null;
+      if (_disposed || !_supported) return;
+      unawaited(_save());
+    });
+  }
+
+  /// 按最近播放时间保留最新的统计条目，淘汰更旧的记录。
+  void _trimStats() {
+    if (_stats.length <= _maxStatsEntries) return;
+    final ordered = _stats.entries.toList()
+      ..sort((a, b) => b.value.lastPlayedAt.compareTo(a.value.lastPlayedAt));
+    for (final entry in ordered.skip(_maxStatsEntries)) {
+      _stats.remove(entry.key);
+    }
   }
 
   Future<void> _writeIndex() async {
@@ -478,7 +509,8 @@ class IoAudioCache extends AudioCache {
       final stat = _stats[track.id] ??= TrackPlayStat();
       stat.playCount += 1;
       stat.lastPlayedAt = DateTime.now().millisecondsSinceEpoch;
-      unawaited(_save());
+      _trimStats();
+      _scheduleSave();
       _enqueue(track, tunnelProvider);
     }());
   }
@@ -1016,6 +1048,12 @@ class IoAudioCache extends AudioCache {
   @override
   void dispose() {
     _disposed = true;
+    final timer = _saveTimer;
+    _saveTimer = null;
+    if (timer != null && timer.isActive) {
+      timer.cancel();
+      unawaited(_save());
+    }
     super.dispose();
   }
 }

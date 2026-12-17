@@ -24,16 +24,34 @@ var (
 	errNoDataChannel = errors.New("data channel not ready")
 )
 
+const (
+	// pendingCandidateTTL 未被消费的 ICE candidate 最长保留时间。
+	pendingCandidateTTL = 30 * time.Second
+	// pendingCandidateMaxPerSession 单会话 pending candidate 上限。
+	pendingCandidateMaxPerSession = 64
+	// pendingSessionMax 全局 pending 会话队列上限。
+	pendingSessionMax = 64
+)
+
+type pendingCandidate struct {
+	init webrtc.ICECandidateInit
+	at   time.Time
+}
+
 type Manager struct {
 	client    *control.Client
 	streams   http.Handler
 	versionFn func() int64
 
-	mu         sync.Mutex
-	iceConfig  []model.ICEServer
-	candidates []model.PeerCandidate
-	sessions   map[string]*peerSession
-	pending    map[string][]webrtc.ICECandidateInit
+	mu            sync.Mutex
+	iceConfig     []model.ICEServer
+	candidates    []model.PeerCandidate
+	sessions      map[string]*peerSession
+	pending       map[string][]pendingCandidate
+	pendingWarnAt time.Time
+
+	// now 仅测试注入用；为 nil 时使用 time.Now。
+	now func() time.Time
 
 	wsMu sync.Mutex
 	ws   *websocket.Conn
@@ -45,7 +63,7 @@ func NewManager(client *control.Client, streams http.Handler, versionFn func() i
 		streams:   streams,
 		versionFn: versionFn,
 		sessions:  map[string]*peerSession{},
-		pending:   map[string][]webrtc.ICECandidateInit{},
+		pending:   map[string][]pendingCandidate{},
 	}
 }
 
@@ -348,8 +366,7 @@ func (m *Manager) handleOffer(ws *websocket.Conn, sessionID, offerSDP string) {
 
 	m.mu.Lock()
 	m.sessions[sessionID] = ps
-	pending := m.pending[sessionID]
-	delete(m.pending, sessionID)
+	pending := m.takePendingLocked(sessionID, m.nowTime())
 	m.mu.Unlock()
 	for _, cand := range pending {
 		if err := pc.AddICECandidate(cand); err != nil {
@@ -384,7 +401,7 @@ func (m *Manager) addRemoteCandidate(sessionID string, cand webrtc.ICECandidateI
 	m.mu.Lock()
 	ps := m.sessions[sessionID]
 	if ps == nil {
-		m.pending[sessionID] = append(m.pending[sessionID], cand)
+		m.addPendingLocked(sessionID, cand, m.nowTime())
 		m.mu.Unlock()
 		return
 	}
@@ -392,8 +409,81 @@ func (m *Manager) addRemoteCandidate(sessionID string, cand webrtc.ICECandidateI
 	if err := ps.pc.AddICECandidate(cand); err != nil {
 		log.Printf("peer: add candidate failed session=%s: %v (buffering)", sessionID, err)
 		m.mu.Lock()
-		m.pending[sessionID] = append(m.pending[sessionID], cand)
+		m.addPendingLocked(sessionID, cand, m.nowTime())
 		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) nowTime() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
+
+func (m *Manager) takePendingLocked(sessionID string, now time.Time) []webrtc.ICECandidateInit {
+	list := m.pending[sessionID]
+	delete(m.pending, sessionID)
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]webrtc.ICECandidateInit, 0, len(list))
+	for _, pc := range list {
+		if now.Sub(pc.at) <= pendingCandidateTTL {
+			out = append(out, pc.init)
+		}
+	}
+	return out
+}
+
+// addPendingLocked 将 candidate 放入会话的待消费队列，带 TTL 与容量上限保护。
+// 调用方需持有 m.mu。
+func (m *Manager) addPendingLocked(sessionID string, cand webrtc.ICECandidateInit, now time.Time) {
+	if m.pending == nil {
+		m.pending = map[string][]pendingCandidate{}
+	}
+	list, exists := m.pending[sessionID]
+	if !exists && len(m.pending) >= pendingSessionMax {
+		m.prunePendingLocked(now)
+	}
+	if !exists && len(m.pending) >= pendingSessionMax {
+		// 仍然超限：淘汰任意一个会话队列，避免异常 candidate 无限占用内存。
+		for sid := range m.pending {
+			delete(m.pending, sid)
+			break
+		}
+		if now.Sub(m.pendingWarnAt) >= 5*time.Second {
+			log.Printf("peer: pending candidate session cap reached (%d), dropping extra queue", pendingSessionMax)
+			m.pendingWarnAt = now
+		}
+	}
+	kept := list[:0]
+	for _, pc := range list {
+		if now.Sub(pc.at) <= pendingCandidateTTL {
+			kept = append(kept, pc)
+		}
+	}
+	if len(kept) >= pendingCandidateMaxPerSession {
+		m.pending[sessionID] = kept
+		return
+	}
+	kept = append(kept, pendingCandidate{init: cand, at: now})
+	m.pending[sessionID] = kept
+}
+
+func (m *Manager) prunePendingLocked(now time.Time) {
+	for sid, list := range m.pending {
+		kept := list[:0]
+		for _, pc := range list {
+			if now.Sub(pc.at) <= pendingCandidateTTL {
+				kept = append(kept, pc)
+			}
+		}
+		if len(kept) == 0 {
+			delete(m.pending, sid)
+		} else {
+			m.pending[sid] = kept
+		}
 	}
 }
 
@@ -412,7 +502,7 @@ func (m *Manager) closeAllSessions() {
 	m.mu.Lock()
 	sessions := m.sessions
 	m.sessions = map[string]*peerSession{}
-	m.pending = map[string][]webrtc.ICECandidateInit{}
+	m.pending = map[string][]pendingCandidate{}
 	m.mu.Unlock()
 	for _, ps := range sessions {
 		ps.close()

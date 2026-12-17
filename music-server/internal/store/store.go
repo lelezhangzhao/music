@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -79,6 +80,22 @@ type Filter struct {
 
 type Store struct {
 	db *sql.DB
+
+	facetsMu    sync.Mutex
+	facetsCache map[string]facetsCacheEntry
+	facetsGen   uint64
+}
+
+const (
+	// facetsCacheTTL 控制 Facets 查询结果缓存的存活时间，
+	// 数据同步与用户标签写操作会主动失效缓存。
+	facetsCacheTTL        = 5 * time.Second
+	facetsCacheMaxEntries = 128
+)
+
+type facetsCacheEntry struct {
+	facets    Facets
+	expiresAt time.Time
 }
 
 func Open(path string) (*Store, error) {
@@ -245,12 +262,16 @@ func (s *Store) Sync(agentID string, version int64, reset bool, tracks []Track, 
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.invalidateFacetsCache()
 	_ = version // version is tracked in the hub; kept in the API signature for future audit tables
 	return nil
 }
 
 func applySync(tx *sql.Tx, agentID string, reset bool, tracks []Track, removed []string) error {
 	if reset {
+		if _, err := tx.Exec(`DELETE FROM user_tags WHERE agent_id = ?`, agentID); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`DELETE FROM track_tags WHERE agent_id = ?`, agentID); err != nil {
 			return err
 		}
@@ -333,6 +354,9 @@ func applySync(tx *sql.Tx, agentID string, reset bool, tracks []Track, removed [
 	for _, id := range removed {
 		if id == "" {
 			continue
+		}
+		if _, err := tx.Exec(`DELETE FROM user_tags WHERE agent_id = ? AND track_id = ?`, agentID, id); err != nil {
+			return err
 		}
 		if _, err := tx.Exec(`DELETE FROM track_tags WHERE agent_id = ? AND track_id = ?`, agentID, id); err != nil {
 			return err
@@ -648,7 +672,24 @@ func (s *Store) userTagFacets(agentID string, f Filter, limit int) ([]FacetItem,
 	return out, rows.Err()
 }
 
+// Facets 返回当前筛选条件下各维度的分面计数；结果按 agentID+筛选条件做短 TTL 缓存。
 func (s *Store) Facets(agentID string, f Filter) (Facets, error) {
+	key := facetsCacheKey(agentID, f)
+	if cached, ok := s.getFacetsCache(key); ok {
+		return cached, nil
+	}
+	s.facetsMu.Lock()
+	gen := s.facetsGen
+	s.facetsMu.Unlock()
+	out, err := s.buildFacets(agentID, f)
+	if err != nil {
+		return out, err
+	}
+	s.putFacetsCache(key, out, gen)
+	return cloneFacets(out), nil
+}
+
+func (s *Store) buildFacets(agentID string, f Filter) (Facets, error) {
 	out := Facets{
 		Categories: []FacetItem{},
 		Langs:      []FacetItem{},
@@ -707,6 +748,102 @@ func (s *Store) Facets(agentID string, f Filter) (Facets, error) {
 		return out, err
 	}
 	return out, nil
+}
+
+func facetsCacheKey(agentID string, f Filter) string {
+	var b strings.Builder
+	b.WriteString(agentID)
+	b.WriteByte(0)
+	b.WriteString(f.Q)
+	for _, list := range [][]string{f.IDs, f.Artists, f.Categories, f.Langs, f.Exts, f.Tags, f.Genres, f.Albums} {
+		b.WriteByte(0)
+		b.WriteString(strings.Join(list, "\x1f"))
+	}
+	b.WriteByte(0)
+	for i, d := range f.Decades {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%d", d)
+	}
+	b.WriteByte(0)
+	b.WriteString(f.Sort)
+	b.WriteByte(0)
+	b.WriteString(f.UserID)
+	b.WriteByte(0)
+	fmt.Fprintf(&b, "%d:%d", f.Limit, f.Offset)
+	return b.String()
+}
+
+func cloneFacetItems(items []FacetItem) []FacetItem {
+	if items == nil {
+		return nil
+	}
+	out := make([]FacetItem, len(items))
+	copy(out, items)
+	return out
+}
+
+func cloneFacets(f Facets) Facets {
+	f.Categories = cloneFacetItems(f.Categories)
+	f.Langs = cloneFacetItems(f.Langs)
+	f.Exts = cloneFacetItems(f.Exts)
+	f.Tags = cloneFacetItems(f.Tags)
+	f.UserTags = cloneFacetItems(f.UserTags)
+	f.Genres = cloneFacetItems(f.Genres)
+	f.Decades = cloneFacetItems(f.Decades)
+	f.Albums = cloneFacetItems(f.Albums)
+	return f
+}
+
+func (s *Store) getFacetsCache(key string) (Facets, bool) {
+	s.facetsMu.Lock()
+	defer s.facetsMu.Unlock()
+	entry, ok := s.facetsCache[key]
+	if !ok {
+		return Facets{}, false
+	}
+	if !time.Now().Before(entry.expiresAt) {
+		delete(s.facetsCache, key)
+		return Facets{}, false
+	}
+	return cloneFacets(entry.facets), true
+}
+
+func (s *Store) putFacetsCache(key string, facets Facets, gen uint64) {
+	s.facetsMu.Lock()
+	defer s.facetsMu.Unlock()
+	// 构建期间若发生了写操作（generation 变化），丢弃本次结果避免回填旧数据。
+	if gen != s.facetsGen {
+		return
+	}
+	if s.facetsCache == nil {
+		s.facetsCache = map[string]facetsCacheEntry{}
+	}
+	now := time.Now()
+	if len(s.facetsCache) >= facetsCacheMaxEntries {
+		for k, entry := range s.facetsCache {
+			if !now.Before(entry.expiresAt) {
+				delete(s.facetsCache, k)
+			}
+		}
+		if len(s.facetsCache) >= facetsCacheMaxEntries {
+			s.facetsCache = map[string]facetsCacheEntry{}
+		}
+	}
+	s.facetsCache[key] = facetsCacheEntry{
+		facets:    cloneFacets(facets),
+		expiresAt: now.Add(facetsCacheTTL),
+	}
+}
+
+func (s *Store) invalidateFacetsCache() {
+	s.facetsMu.Lock()
+	s.facetsGen++
+	if len(s.facetsCache) > 0 {
+		s.facetsCache = map[string]facetsCacheEntry{}
+	}
+	s.facetsMu.Unlock()
 }
 
 func (s *Store) Artists(agentID, q, letter string, limit int) ([]ArtistCount, error) {
@@ -837,7 +974,11 @@ func (s *Store) UpdateUserTags(userID, agentID string, trackIDs, add, remove []s
 		}
 		stmt.Close()
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateFacetsCache()
+	return nil
 }
 
 // DeleteUserTag removes a tag from all tracks owned by the user.
@@ -848,8 +989,14 @@ func (s *Store) DeleteUserTag(userID, agentID, rawTag string) error {
 	}
 	if agentID == "" {
 		_, err := s.db.Exec(`DELETE FROM user_tags WHERE user_id = ? AND tag = ?`, userID, tag)
+		if err == nil {
+			s.invalidateFacetsCache()
+		}
 		return err
 	}
 	_, err := s.db.Exec(`DELETE FROM user_tags WHERE user_id = ? AND agent_id = ? AND tag = ?`, userID, agentID, tag)
+	if err == nil {
+		s.invalidateFacetsCache()
+	}
 	return err
 }

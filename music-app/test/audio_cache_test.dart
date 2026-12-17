@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:music_app/cache/audio_cache_base.dart';
 import 'package:music_app/cache/audio_cache_io.dart';
+import 'package:music_app/models/models.dart';
+import 'package:music_app/services/tunnel_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -189,5 +191,74 @@ void main() {
     expect((entries['t1'] as Map)['file'], '王峰 - 红唇.mp3');
     expect((entries['t2'] as Map)['file'], '王峰 - 红唇 (2).mp3');
     expect((entries['t3'] as Map)['file'], 'AC DC - Back In Black.mp3');
+  });
+
+  test('播放统计：index.json 写入 500ms 防抖合并，clear 立即落盘', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final cache = IoAudioCache(directory: tmp);
+    await cache.ensureInitialized();
+    await cache.clear();
+    final indexFile = File('${tmp.path}/audio_cache/index.json');
+    Future<TunnelClient?> noTunnel() async => null;
+    const track = Track(id: 't1', title: '歌', artist: '手', ext: 'mp3', size: 10);
+
+    cache.recordPlayback(track, noTunnel);
+    cache.recordPlayback(track, noTunnel);
+    cache.recordPlayback(track, noTunnel);
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    var saved = jsonDecode(await indexFile.readAsString()) as Map<String, dynamic>;
+    // 防抖窗口内尚未落盘
+    expect((saved['stats'] as Map).containsKey('t1'), isFalse);
+
+    await Future<void>.delayed(const Duration(milliseconds: 650));
+    saved = jsonDecode(await indexFile.readAsString()) as Map<String, dynamic>;
+    // 三次连续播放合并为一次写入，计数完整保留
+    expect(((saved['stats'] as Map)['t1'] as Map)['play_count'], 3);
+
+    const track2 = Track(id: 't2', title: '歌2', artist: '手', ext: 'mp3', size: 10);
+    cache.recordPlayback(track2, noTunnel);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    await cache.clear();
+    saved = jsonDecode(await indexFile.readAsString()) as Map<String, dynamic>;
+    expect((saved['stats'] as Map).containsKey('t2'), isTrue);
+    cache.dispose();
+  });
+
+  test('播放统计：超过 200 条时按最近播放时间保留最新', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final filesDir = Directory('${tmp.path}/audio_cache/files');
+    await filesDir.create(recursive: true);
+    final stats = <String, dynamic>{
+      for (var i = 0; i < 250; i++)
+        's$i': {'play_count': 1, 'last_played_at': i},
+    };
+    await File('${tmp.path}/audio_cache/index.json').writeAsString(
+      jsonEncode(<String, dynamic>{'version': 1, 'entries': {}, 'stats': stats}),
+    );
+    final cache = IoAudioCache(directory: tmp);
+    await cache.ensureInitialized();
+    // clear 不删除播放统计，同时触发一次同步落盘
+    await cache.clear();
+    final saved = jsonDecode(
+      await File('${tmp.path}/audio_cache/index.json').readAsString(),
+    ) as Map<String, dynamic>;
+    final kept = (saved['stats'] as Map).keys.cast<String>().toSet();
+    expect(kept.length, 200);
+    expect(kept.contains('s249'), isTrue);
+    expect(kept.contains('s50'), isTrue);
+    expect(kept.contains('s49'), isFalse);
+    cache.dispose();
   });
 }
