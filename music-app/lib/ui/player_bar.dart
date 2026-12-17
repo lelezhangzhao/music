@@ -5,6 +5,7 @@ import '../services/play_queue.dart';
 import '../services/player_controller.dart';
 import 'lyrics_page.dart';
 import 'theme.dart';
+import 'volume_sheet.dart';
 
 class PlayerBar extends StatefulWidget {
   const PlayerBar({super.key, required this.player, this.lyrics});
@@ -54,7 +55,7 @@ class _PlayerBarState extends State<PlayerBar> {
       track?.artist,
       p.playing,
       p.loading,
-      p.muted,
+      p.volumePercent,
       p.mode.name,
       p.error,
       p.duration.inMilliseconds,
@@ -203,12 +204,10 @@ class _PlayerBarState extends State<PlayerBar> {
                 ),
               ),
               IconButton(
-                tooltip: player.muted ? '取消静音' : '静音',
-                onPressed: player.toggleMute,
+                tooltip: '音量 ${player.volumePercent}%',
+                onPressed: () => showVolumeSheet(context, player: player),
                 icon: Icon(
-                  player.muted
-                      ? Icons.volume_off_rounded
-                      : Icons.volume_up_rounded,
+                  _volumeIcon(player.volumePercent),
                   size: 20,
                   color: AppColors.textSecondary,
                 ),
@@ -387,6 +386,12 @@ String _formatDuration(Duration duration) {
     return '$hours:${two(minutes)}:${two(seconds)}';
   }
   return '${two(minutes)}:${two(seconds)}';
+}
+
+IconData _volumeIcon(int percent) {
+  if (percent <= 0) return Icons.volume_off_rounded;
+  if (percent <= 50) return Icons.volume_down_rounded;
+  return Icons.volume_up_rounded;
 }
 
 IconData _modeIcon(PlaybackMode mode) {

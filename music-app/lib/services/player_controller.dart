@@ -12,6 +12,7 @@ import 'bluetooth_autoplay.dart';
 import 'connection_manager.dart';
 import 'play_queue.dart';
 import 'playback_fader.dart';
+import 'playback_volume.dart';
 
 /// 播放队列与播放器状态管理。播放器访问的是流代理地址：
 /// 原生端为 `http://127.0.0.1:{port}/stream/{id}`，Web 端为 `/stream/{id}`。
@@ -26,10 +27,15 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     PlaybackMode initialMode = PlaybackMode.sequential,
   })  : _prefs = prefs,
         _snapshotKey = snapshotKey,
-        _queue = PlaybackQueue(mode: initialMode) {
+        _queue = PlaybackQueue(mode: initialMode),
+        _volumeState = PlaybackVolume(
+          initialPercent: prefs?.getInt(_volumePrefsKey) ?? 100,
+          lastAudiblePercent: prefs?.getInt(_lastAudiblePrefsKey) ?? 100,
+        ) {
     _fader = PlaybackFader(
       applyVolume: (volume) => _player.setVolume(volume),
     );
+    _fader.reset(_volumeState.gain);
     _restoreSnapshot();
     _posSub = _player.onPositionChanged.listen((p) {
       if (_disposed) return;
@@ -63,6 +69,8 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
 
   static const int _maxPersistedQueue = 300;
   static const Duration _persistDelay = Duration(milliseconds: 500);
+  static const String _volumePrefsKey = 'player_volume_percent';
+  static const String _lastAudiblePrefsKey = 'player_volume_last_audible';
 
   final ConnectionManager connection;
   final StreamProxy proxy;
@@ -71,6 +79,7 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
   final SharedPreferences? _prefs;
   final String? _snapshotKey;
   final PlaybackQueue _queue;
+  final PlaybackVolume _volumeState;
 
   final AudioPlayer _player = AudioPlayer();
   late final PlaybackFader _fader;
@@ -85,7 +94,6 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
   Duration duration = Duration.zero;
   bool playing = false;
   bool loading = false;
-  bool muted = false;
   bool ended = false;
   String? error;
 
@@ -104,6 +112,14 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     final value = position.inMilliseconds / duration.inMilliseconds;
     return value.clamp(0.0, 1.0);
   }
+
+  /// 应用内播放音量百分比（0-100%，1% 步进）。
+  int get volumePercent => _volumeState.percent;
+
+  /// 0.0-1.0 的播放器增益。
+  double get volume => _volumeState.gain;
+
+  bool get muted => _volumeState.muted;
 
   /// 蓝牙耳机连接时是否允许自动恢复播放。
   @override
@@ -165,7 +181,7 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
       if (_disposed || seq != _playSequence) return;
       _schedulePersist();
       notifyListeners();
-      unawaited(_fader.fadeIn(target: muted ? 0 : 1.0));
+      unawaited(_fader.fadeIn(target: volume));
     } catch (e) {
       if (_disposed || seq != _playSequence) return;
       error = '恢复播放失败：$e';
@@ -237,10 +253,25 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     }
   }
 
-  Future<void> toggleMute() async {
-    muted = !muted;
+  /// 切换静音/取消静音（取消静音恢复为静音前的音量）。
+  void toggleMute() {
+    _volumeState.toggleMute();
+    _applyVolumeChange();
+  }
+
+  /// 设置播放音量（0-100%，1% 步进），立即生效并持久化。
+  void setVolumePercent(int percent) {
+    if (!_volumeState.setPercent(percent)) return;
+    _applyVolumeChange();
+  }
+
+  void _applyVolumeChange() {
+    _fader.setImmediate(volume);
+    unawaited(_prefs?.setInt(_volumePrefsKey, _volumeState.percent));
+    unawaited(
+      _prefs?.setInt(_lastAudiblePrefsKey, _volumeState.lastAudiblePercent),
+    );
     notifyListeners();
-    _fader.setImmediate(muted ? 0 : 1.0);
   }
 
   /// 设置播放模式（连续播放 / 随机播放 / 单曲循环），并持久化。
@@ -316,7 +347,7 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
       _sourceReady = true;
       loading = false;
       notifyListeners();
-      unawaited(_fader.fadeIn(target: muted ? 0 : 1.0));
+      unawaited(_fader.fadeIn(target: volume));
       // 记录播放次数/时间，并在后台把这首歌缓存到本机（下次直接本地播放）
       cache?.recordPlayback(track, connection.ensureTunnel);
     } catch (e) {

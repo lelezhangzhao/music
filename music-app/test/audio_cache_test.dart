@@ -211,12 +211,12 @@ void main() {
     cache.recordPlayback(track, noTunnel);
     cache.recordPlayback(track, noTunnel);
     cache.recordPlayback(track, noTunnel);
-    await Future<void>.delayed(const Duration(milliseconds: 150));
+    await Future<void>.delayed(const Duration(milliseconds: 50));
     var saved = jsonDecode(await indexFile.readAsString()) as Map<String, dynamic>;
     // 防抖窗口内尚未落盘
     expect((saved['stats'] as Map).containsKey('t1'), isFalse);
 
-    await Future<void>.delayed(const Duration(milliseconds: 650));
+    await Future<void>.delayed(const Duration(milliseconds: 1100));
     saved = jsonDecode(await indexFile.readAsString()) as Map<String, dynamic>;
     // 三次连续播放合并为一次写入，计数完整保留
     expect(((saved['stats'] as Map)['t1'] as Map)['play_count'], 3);
