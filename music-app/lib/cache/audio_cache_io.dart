@@ -22,6 +22,11 @@ const MethodChannel _storageChannel =
 /// 通过设置界面修改上限时的最低值，避免把缓存压到几乎不可用。
 const int _minLimitBytes = 256 * 1024 * 1024;
 
+/// 后台缓存下载各阶段超时：避免 P2P 流中途停滞时永久占用串行下载队列。
+const Duration _tunnelTimeout = Duration(seconds: 15);
+const Duration _requestTimeout = Duration(seconds: 30);
+const Duration _chunkIdleTimeout = Duration(seconds: 30);
+
 /// 平台无关入口：原生端创建真实磁盘缓存并异步初始化。
 AudioCache createAudioCache() {
   final cache = IoAudioCache();
@@ -527,7 +532,7 @@ class IoAudioCache extends AudioCache {
 
     TunnelClient? tunnel;
     try {
-      tunnel = await tunnelProvider();
+      tunnel = await tunnelProvider().timeout(_tunnelTimeout);
     } catch (_) {
       tunnel = null;
     }
@@ -535,10 +540,12 @@ class IoAudioCache extends AudioCache {
 
     TunnelResponse response;
     try {
-      response = await tunnel.request(
-        'GET',
-        '/stream/${Uri.encodeComponent(track.id)}',
-      );
+      response = await tunnel
+          .request(
+            'GET',
+            '/stream/${Uri.encodeComponent(track.id)}',
+          )
+          .timeout(_requestTimeout);
     } catch (_) {
       return;
     }
@@ -565,7 +572,15 @@ class IoAudioCache extends AudioCache {
     IOSink? sink;
     try {
       sink = tmp.openWrite();
-      await for (final chunk in response.body) {
+      final body = response.body.timeout(
+        _chunkIdleTimeout,
+        onTimeout: (events) {
+          events
+            ..addError(TimeoutException('audio cache stream stalled'))
+            ..close();
+        },
+      );
+      await for (final chunk in body) {
         written += chunk.length;
         if (written > _limitBytes) {
           overflow = true;
@@ -610,6 +625,11 @@ class IoAudioCache extends AudioCache {
       final dest = File('${filesDir.path}/$fileName');
       if (await dest.exists()) await dest.delete();
       await tmp.rename(dest.path);
+      if (epoch != _epoch) {
+        // 下载期间发生了 clear()/目录切换：不要留下孤儿文件与索引项。
+        await _deleteIfExists(dest);
+        return;
+      }
 
       final old = _entries.remove(track.id);
       if (old != null) _usedBytes -= old.size;

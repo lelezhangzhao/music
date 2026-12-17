@@ -31,6 +31,7 @@ class WidgetSync {
   static const MethodChannel _channel =
       MethodChannel('com.localmusic.music_app/widget');
   static const int _seekJumpThresholdMs = 1500;
+  static const int _seekCheckIntervalMs = 500;
   static const Duration _retryDelay = Duration(seconds: 5);
 
   final AppController _controller;
@@ -44,6 +45,8 @@ class WidgetSync {
   bool _started = false;
   bool _disposed = false;
   bool _retryScheduled = false;
+  String? _lastStructuralKey;
+  int _seekCheckAt = 0;
 
   bool get _supported =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
@@ -81,9 +84,41 @@ class WidgetSync {
     _scheduleSync();
   }
 
+  /// 结构性字段（曲目/播放态/模式/时长）生成廉价指纹，用于区分换歌等变化
+  /// 与每秒约 5 次的纯位置回调。
+  String _structuralKeyOf(PlayerController? player) {
+    final track = player?.current;
+    if (track == null) return '';
+    return <Object?>[
+      track.id,
+      track.ext,
+      player!.playing,
+      player.mode.name,
+      player.duration.inMilliseconds,
+    ].join('|');
+  }
+
   void _onPlayerChanged() {
     if (_disposed) return;
-    _scheduleSync();
+    final player = _controller.player;
+    final key = _structuralKeyOf(player);
+    if (key != _lastStructuralKey) {
+      _lastStructuralKey = key;
+      _scheduleSync();
+      return;
+    }
+    // 纯位置回调（约 5Hz）：仅节流检查 seek 跳变，不重建整段状态。
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _seekCheckAt < _seekCheckIntervalMs) return;
+    _seekCheckAt = now;
+    final positionMs = player?.position.inMilliseconds ?? 0;
+    final lastPosition = (_lastState['position_ms'] as num?)?.toInt() ?? 0;
+    final expected = _lastState['playing'] == true && _lastPushAt > 0
+        ? lastPosition + (now - _lastPushAt)
+        : lastPosition;
+    if ((positionMs - expected).abs() > _seekJumpThresholdMs) {
+      _scheduleSync();
+    }
   }
 
   List<Map<String, Object>> _scheduleAt(Duration position) {
@@ -132,6 +167,7 @@ class WidgetSync {
 
   void _scheduleSync() {
     if (!_supported || _disposed) return;
+    _lastStructuralKey = _structuralKeyOf(_controller.player);
     final state = _buildState();
     final signature = _signatureOf(state);
     if (signature != _lastSignature) {
@@ -154,6 +190,7 @@ class WidgetSync {
     _retryTimer?.cancel();
     _retryTimer = null;
     _retryScheduled = false;
+    _lastStructuralKey = _structuralKeyOf(_controller.player);
     _lastState = state;
     _lastSignature = signature;
     _lastPushAt = DateTime.now().millisecondsSinceEpoch;

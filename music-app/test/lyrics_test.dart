@@ -334,6 +334,22 @@ void main() {
     expect(transport.requests, hasLength(1));
   });
 
+  test('LyricsRepository prefetch backs off after failed batch', () async {
+    final transport = _FakeTransport(
+      (request) async =>
+          const LyricsHttpResponse(status: 500, headers: {}, body: []),
+    );
+    final store = _FakeStore();
+    final repo = LyricsRepository(transport: transport, store: store);
+    const upcoming = Track(id: 'cool1', title: '冷却', artist: '歌手', ext: 'mp3');
+    await repo.prefetch(const [upcoming]);
+    expect(transport.requests, hasLength(1));
+
+    // 冷却期内再次预取同一曲目不应重复请求。
+    await repo.prefetch(const [upcoming]);
+    expect(transport.requests, hasLength(1));
+  });
+
   test('IoLyricsCacheStore writes, reads and deletes json', () async {
     final dir = await Directory.systemTemp.createTemp('lyrics_cache_test');
     addTearDown(() => dir.delete(recursive: true));

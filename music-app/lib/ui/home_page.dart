@@ -1169,11 +1169,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       key: const ValueKey('scroll-top-bar'),
       color: AppColors.surfaceHigh,
       elevation: 8,
-      shadowColor: Colors.black.withOpacity(0.5),
+      shadowColor: Colors.black.withValues(alpha: 0.5),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(22),
         side: BorderSide(
-          color: AppColors.accent.withOpacity(0.85),
+          color: AppColors.accent.withValues(alpha: 0.85),
           width: 1.6,
         ),
       ),
@@ -1349,9 +1349,9 @@ class _ConnectionPill extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
           decoration: BoxDecoration(
-            color: color.withOpacity(0.12),
+            color: color.withValues(alpha: 0.12),
             borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: color.withOpacity(0.35)),
+            border: Border.all(color: color.withValues(alpha: 0.35)),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
@@ -1401,10 +1401,10 @@ class _Pill extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 12),
       alignment: Alignment.center,
       decoration: BoxDecoration(
-        color: active ? AppColors.accent.withOpacity(0.22) : AppColors.surfaceHigh,
+        color: active ? AppColors.accent.withValues(alpha: 0.22) : AppColors.surfaceHigh,
         borderRadius: BorderRadius.circular(999),
         border: Border.all(
-          color: active ? AppColors.accent.withOpacity(0.8) : AppColors.border,
+          color: active ? AppColors.accent.withValues(alpha: 0.8) : AppColors.border,
         ),
       ),
       child: Row(
@@ -1464,9 +1464,9 @@ class _SelectedChip extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.only(left: 10),
       decoration: BoxDecoration(
-        color: AppColors.accent.withOpacity(0.16),
+        color: AppColors.accent.withValues(alpha: 0.16),
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: AppColors.accent.withOpacity(0.55)),
+        border: Border.all(color: AppColors.accent.withValues(alpha: 0.55)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1542,9 +1542,9 @@ class _TrackTile extends StatelessWidget {
       if (track.album.isNotEmpty) track.album,
     ].join(' · ');
     final bgColor = selecting && selected
-        ? AppColors.accent.withOpacity(0.16)
+        ? AppColors.accent.withValues(alpha: 0.16)
         : isCurrent
-            ? AppColors.accent.withOpacity(0.14)
+            ? AppColors.accent.withValues(alpha: 0.14)
             : Colors.transparent;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
@@ -1588,7 +1588,7 @@ class _TrackTile extends StatelessWidget {
                     alignment: Alignment.center,
                     decoration: BoxDecoration(
                       color: isCurrent
-                          ? AppColors.accent.withOpacity(0.25)
+                          ? AppColors.accent.withValues(alpha: 0.25)
                           : AppColors.surfaceHigh,
                       borderRadius: BorderRadius.circular(12),
                     ),
@@ -1816,9 +1816,9 @@ class _FormatBadge extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(
-        color: color.withOpacity(0.12),
+        color: color.withValues(alpha: 0.12),
         borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: color.withOpacity(0.3)),
+        border: Border.all(color: color.withValues(alpha: 0.3)),
       ),
       child: Text(
         lower.isEmpty ? '?' : lower.toUpperCase(),

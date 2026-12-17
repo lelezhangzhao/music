@@ -270,7 +270,7 @@ class _UpdateSheetState extends State<UpdateSheet> {
               label: Text(controller.busy ? '正在检查…' : '检查更新'),
               style: OutlinedButton.styleFrom(
                 foregroundColor: AppColors.accent,
-                side: BorderSide(color: AppColors.accent.withOpacity(0.5)),
+                side: BorderSide(color: AppColors.accent.withValues(alpha: 0.5)),
                 padding: const EdgeInsets.symmetric(vertical: 11),
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(10),
@@ -311,7 +311,7 @@ class _UpdateSheetState extends State<UpdateSheet> {
                   padding:
                       const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                   decoration: BoxDecoration(
-                    color: AppColors.danger.withOpacity(0.16),
+                    color: AppColors.danger.withValues(alpha: 0.16),
                     borderRadius: BorderRadius.circular(999),
                   ),
                   child: const Text(
@@ -410,9 +410,9 @@ class _UpdateSheetState extends State<UpdateSheet> {
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
               decoration: BoxDecoration(
-                color: AppColors.warning.withOpacity(0.12),
+                color: AppColors.warning.withValues(alpha: 0.12),
                 borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: AppColors.warning.withOpacity(0.35)),
+                border: Border.all(color: AppColors.warning.withValues(alpha: 0.35)),
               ),
               child: const Row(
                 crossAxisAlignment: CrossAxisAlignment.start,

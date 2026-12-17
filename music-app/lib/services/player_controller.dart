@@ -180,15 +180,15 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     _pausing = true;
     final seq = _playSequence;
     try {
-      final completed = await _fader.fadeOut();
+      await _fader.fadeOut();
       if (_disposed || seq != _playSequence) return;
-      if (completed) {
-        await _player.pause();
-        if (_disposed || seq != _playSequence) return;
-        playing = false;
-        _schedulePersist();
-        notifyListeners();
-      }
+      // 渐出可能被静音切换等操作打断（fadeOut 返回 false），只要播放序列
+      // 未变化（没有切歌/销毁）仍然必须真正暂停，避免暂停操作被静默吞掉。
+      await _player.pause();
+      if (_disposed || seq != _playSequence) return;
+      playing = false;
+      _schedulePersist();
+      notifyListeners();
     } catch (e) {
       if (_disposed || seq != _playSequence) return;
       error = '暂停失败：$e';

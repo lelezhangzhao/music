@@ -414,8 +414,8 @@ class _ActionRow extends StatelessWidget {
   Widget build(BuildContext context) {
     return InkWell(
       onTap: onTap,
-      splashColor: AppColors.accent.withOpacity(0.12),
-      highlightColor: AppColors.accent.withOpacity(0.06),
+      splashColor: AppColors.accent.withValues(alpha: 0.12),
+      highlightColor: AppColors.accent.withValues(alpha: 0.06),
       child: ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 50),
         child: Padding(

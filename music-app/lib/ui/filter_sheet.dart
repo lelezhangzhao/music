@@ -514,8 +514,8 @@ class _FilterSheetState extends State<FilterSheet> {
                       _scheduleReload();
                     },
                     deleteIconColor: AppColors.accent,
-                    backgroundColor: AppColors.accent.withOpacity(0.18),
-                    side: BorderSide(color: AppColors.accent.withOpacity(0.6)),
+                    backgroundColor: AppColors.accent.withValues(alpha: 0.18),
+                    side: BorderSide(color: AppColors.accent.withValues(alpha: 0.6)),
                     visualDensity: VisualDensity.compact,
                     materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
@@ -599,7 +599,7 @@ class _SectionTitle extends StatelessWidget {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
             decoration: BoxDecoration(
-              color: AppColors.accent.withOpacity(0.18),
+              color: AppColors.accent.withValues(alpha: 0.18),
               borderRadius: BorderRadius.circular(999),
             ),
             child: Text(
@@ -637,7 +637,7 @@ class _FacetChip extends StatelessWidget {
     final maxWidth = MediaQuery.of(context).size.width - 90;
     return Material(
       color: selected
-          ? AppColors.accent.withOpacity(0.2)
+          ? AppColors.accent.withValues(alpha: 0.2)
           : AppColors.surfaceHigh,
       borderRadius: BorderRadius.circular(999),
       child: InkWell(
@@ -649,7 +649,7 @@ class _FacetChip extends StatelessWidget {
             borderRadius: BorderRadius.circular(999),
             border: Border.all(
               color: selected
-                  ? AppColors.accent.withOpacity(0.8)
+                  ? AppColors.accent.withValues(alpha: 0.8)
                   : AppColors.border,
             ),
           ),
@@ -683,8 +683,8 @@ class _FacetChip extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 10.5,
                     color: selected
-                        ? AppColors.accent.withOpacity(0.85)
-                        : AppColors.textSecondary.withOpacity(0.75),
+                        ? AppColors.accent.withValues(alpha: 0.85)
+                        : AppColors.textSecondary.withValues(alpha: 0.75),
                   ),
                 ),
               ],

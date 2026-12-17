@@ -27,6 +27,7 @@ type Server struct {
 	agentByID      map[string]config.AgentConfig
 	agentIDByToken map[string]string
 	upgrader       websocket.Upgrader
+	loginLimiter   *loginLimiter
 }
 
 func New(cfg *config.Config, st *store.Store, hub *signal.Hub) *Server {
@@ -37,10 +38,11 @@ func New(cfg *config.Config, st *store.Store, hub *signal.Hub) *Server {
 		hub:            hub,
 		agentByID:      make(map[string]config.AgentConfig),
 		agentIDByToken: make(map[string]string),
+		loginLimiter:   newLoginLimiter(),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  64 * 1024,
 			WriteBufferSize: 64 * 1024,
-			CheckOrigin:     func(r *http.Request) bool { return true },
+			CheckOrigin:     sameOriginRequest,
 		},
 	}
 	for _, a := range cfg.Agents {
@@ -78,10 +80,14 @@ func (s *Server) Handler() http.Handler {
 
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h := w.Header()
-		h.Set("Access-Control-Allow-Origin", "*")
-		h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-		h.Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		// 仅对同源浏览器请求回显 CORS 头；原生客户端通常不带 Origin，不受影响。
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && sameOriginRequest(r) {
+			h := w.Header()
+			h.Set("Access-Control-Allow-Origin", origin)
+			h.Set("Vary", "Origin")
+			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			h.Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -115,9 +121,6 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64)
 func (s *Server) userAuth(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token := auth.BearerToken(r.Header.Get("Authorization"))
-		if token == "" {
-			token = r.URL.Query().Get("token")
-		}
 		user, err := s.tokens.Verify(token)
 		if err != nil {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", err.Error())
@@ -130,9 +133,6 @@ func (s *Server) userAuth(next func(http.ResponseWriter, *http.Request, string))
 func (s *Server) agentAuth(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token := auth.BearerToken(r.Header.Get("Authorization"))
-		if token == "" {
-			token = r.URL.Query().Get("token")
-		}
 		agentID, ok := s.agentIDByToken[token]
 		if !ok || token == "" {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid agent token")
@@ -148,6 +148,16 @@ type loginReq struct {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if allowed, retryAfter := s.loginLimiter.allow(ip); !allowed {
+		secs := int(retryAfter.Seconds())
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeErr(w, http.StatusTooManyRequests, "too_many_attempts", "登录尝试过于频繁，请稍后再试")
+		return
+	}
 	var req loginReq
 	if err := decodeJSON(w, r, &req, 64<<10); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -161,9 +171,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !ok {
+		s.loginLimiter.fail(ip)
 		writeErr(w, http.StatusUnauthorized, "bad_credentials", "用户名或密码错误")
 		return
 	}
+	s.loginLimiter.reset(ip)
 	token, exp, err := s.tokens.Issue(req.Username, time.Duration(s.cfg.TokenTTLSec)*time.Second)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "token_error", err.Error())

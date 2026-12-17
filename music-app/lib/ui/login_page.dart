@@ -105,7 +105,7 @@ class _LoginPageState extends State<LoginPage> {
                         borderRadius: BorderRadius.circular(20),
                         boxShadow: [
                           BoxShadow(
-                            color: AppColors.accent.withOpacity(0.35),
+                            color: AppColors.accent.withValues(alpha: 0.35),
                             blurRadius: 28,
                             offset: const Offset(0, 10),
                           ),
@@ -144,7 +144,7 @@ class _LoginPageState extends State<LoginPage> {
                     Container(
                       padding: const EdgeInsets.all(20),
                       decoration: BoxDecoration(
-                        color: AppColors.surface.withOpacity(0.92),
+                        color: AppColors.surface.withValues(alpha: 0.92),
                         borderRadius: BorderRadius.circular(20),
                         border: Border.all(color: AppColors.border),
                       ),
@@ -212,10 +212,10 @@ class _LoginPageState extends State<LoginPage> {
                                 vertical: 10,
                               ),
                               decoration: BoxDecoration(
-                                color: AppColors.danger.withOpacity(0.12),
+                                color: AppColors.danger.withValues(alpha: 0.12),
                                 borderRadius: BorderRadius.circular(10),
                                 border: Border.all(
-                                  color: AppColors.danger.withOpacity(0.35),
+                                  color: AppColors.danger.withValues(alpha: 0.35),
                                 ),
                               ),
                               child: Row(

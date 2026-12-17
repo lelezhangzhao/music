@@ -3,6 +3,7 @@ package lyrics
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -143,13 +144,29 @@ func (s *Service) fetchTrack(ctx context.Context, track model.Track, refresh boo
 	s.inflight[track.ID] = call
 	s.mu.Unlock()
 
-	rec, err := s.doFetch(ctx, track, refresh)
-
-	call.rec, call.err = rec, err
-	close(call.done)
-	s.mu.Lock()
-	delete(s.inflight, track.ID)
-	s.mu.Unlock()
+	var (
+		rec *Record
+		err error
+	)
+	// 无论正常返回还是 panic 都必须通知等待者并清理 inflight，
+	// 否则该曲目后续请求会永久阻塞在 <-call.done。
+	defer func() {
+		if r := recover(); r != nil {
+			call.rec = nil
+			call.err = fmt.Errorf("lyrics: fetch panic: %v", r)
+			close(call.done)
+			s.mu.Lock()
+			delete(s.inflight, track.ID)
+			s.mu.Unlock()
+			panic(r)
+		}
+		call.rec, call.err = rec, err
+		close(call.done)
+		s.mu.Lock()
+		delete(s.inflight, track.ID)
+		s.mu.Unlock()
+	}()
+	rec, err = s.doFetch(ctx, track, refresh)
 	return rec, err
 }
 

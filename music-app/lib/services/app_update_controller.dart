@@ -369,9 +369,7 @@ class AppUpdateController extends ChangeNotifier {
       await _engine.ensureDir(updatesDir);
 
       final targetPath = _joinPath(updatesDir, 'app-${r.versionCode}.apk');
-      if (patch == null) {
-        patch = await _selectPatch(r);
-      }
+      patch ??= await _selectPatch(r);
       final patchSize = patch?.size ?? 0;
       final required = r.apkSize + patchSize + _diskSlack;
       final free = await bridge.getFreeBytes(updatesDir);

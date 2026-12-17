@@ -48,7 +48,9 @@ class LyricsRepository {
   final LyricsCacheStore _store;
 
   final Map<String, LyricsFetchResult> _memory = <String, LyricsFetchResult>{};
-  final Map<String, int> _prefetching = <String, int>{};
+
+  /// 每个曲目最近一次预取尝试的时间戳（毫秒），兼作并发去重与失败冷却。
+  final Map<String, int> _prefetchAttemptAt = <String, int>{};
   final Set<String> _prefetched = <String>{};
 
   /// 加载某首歌的歌词：内存命中直接返回；否则用本地缓存的 ETag 做条件请求，
@@ -161,15 +163,15 @@ class LyricsRepository {
   /// 队列预取：把即将播放的歌曲交给 agent 预热（缺失的会异步触发查询）。
   Future<void> prefetch(List<Track> tracks) async {
     final now = DateTime.now().millisecondsSinceEpoch;
+    _prunePrefetchAttempts(now);
     final ids = <String>[];
     for (final track in tracks) {
       final id = track.id;
       if (id.isEmpty) continue;
       if (_memory.containsKey(id) || _prefetched.contains(id)) continue;
-      if (_prefetching.containsKey(id)) continue;
-      final last = _prefetching[id];
+      final last = _prefetchAttemptAt[id];
       if (last != null && now - last < _prefetchCooldownMs) continue;
-      _prefetching[id] = now;
+      _prefetchAttemptAt[id] = now;
       ids.add(id);
       if (ids.length >= _prefetchLimit) break;
     }
@@ -205,10 +207,27 @@ class LyricsRepository {
     } catch (_) {
       // 预取是尽力而为，不影响当前播放。
     } finally {
-      for (final id in ids) {
-        _prefetching.remove(id);
-        if (succeeded) _prefetched.add(id);
+      if (succeeded) {
+        for (final id in ids) {
+          _prefetched.add(id);
+          _prefetchAttemptAt.remove(id);
+        }
       }
+      // 失败的尝试保留时间戳，冷却期内不再重复请求；成功后由 _prefetched 兜底。
+    }
+  }
+
+  /// 清理过期或过多的预取尝试记录，避免失败曲目长期堆积。
+  void _prunePrefetchAttempts(int now) {
+    if (_prefetchAttemptAt.length < 128) return;
+    _prefetchAttemptAt.removeWhere(
+      (_, startedAt) => now - startedAt >= _prefetchCooldownMs,
+    );
+    if (_prefetchAttemptAt.length < 256) return;
+    final entries = _prefetchAttemptAt.entries.toList()
+      ..sort((a, b) => a.value.compareTo(b.value));
+    for (var i = 0; i < entries.length - 128; i++) {
+      _prefetchAttemptAt.remove(entries[i].key);
     }
   }
 

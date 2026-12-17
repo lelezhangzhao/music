@@ -284,7 +284,7 @@ class _ArtistPickerPageState extends State<ArtistPickerPage> {
           height: 50,
           child: Material(
             color: checked
-                ? AppColors.accent.withOpacity(0.12)
+                ? AppColors.accent.withValues(alpha: 0.12)
                 : Colors.transparent,
             borderRadius: BorderRadius.circular(12),
             child: InkWell(
@@ -386,7 +386,7 @@ class _ArtistPickerPageState extends State<ArtistPickerPage> {
       margin: const EdgeInsets.only(bottom: 68),
       padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 4),
       decoration: BoxDecoration(
-        color: AppColors.surfaceHigh.withOpacity(0.92),
+        color: AppColors.surfaceHigh.withValues(alpha: 0.92),
         borderRadius: BorderRadius.circular(999),
         border: Border.all(color: AppColors.border),
       ),

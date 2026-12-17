@@ -474,7 +474,7 @@ class _LyricsPageState extends State<LyricsPage> {
               fontWeight: active ? FontWeight.w700 : FontWeight.w400,
               color: active
                   ? AppColors.textPrimary
-                  : AppColors.textSecondary.withOpacity(0.62),
+                  : AppColors.textSecondary.withValues(alpha: 0.62),
             ),
             child: Text(line.text, textAlign: TextAlign.center),
           ),

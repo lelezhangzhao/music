@@ -292,9 +292,9 @@ class _TagEditorSheetState extends State<TagEditorSheet> {
                                     : () => _apply(remove: [tag]),
                                 deleteIconColor: AppColors.accent2,
                                 backgroundColor:
-                                    AppColors.accent2.withOpacity(0.14),
+                                    AppColors.accent2.withValues(alpha: 0.14),
                                 side: BorderSide(
-                                  color: AppColors.accent2.withOpacity(0.5),
+                                  color: AppColors.accent2.withValues(alpha: 0.5),
                                 ),
                                 visualDensity: VisualDensity.compact,
                                 materialTapTargetSize:

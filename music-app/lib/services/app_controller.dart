@@ -6,7 +6,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../cache/audio_cache.dart';
 import '../lyrics/lyrics_repository.dart';
-import '../lyrics/lyrics_transport.dart';
 import '../models/models.dart';
 import '../stream/stream_proxy.dart';
 import 'api_client.dart';

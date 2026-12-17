@@ -330,9 +330,9 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             decoration: BoxDecoration(
-              color: AppColors.accent.withOpacity(0.08),
+              color: AppColors.accent.withValues(alpha: 0.08),
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: AppColors.accent.withOpacity(0.25)),
+              border: Border.all(color: AppColors.accent.withValues(alpha: 0.25)),
             ),
             child: const Row(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -360,7 +360,7 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
               onPressed: stats.entryCount == 0 ? null : () => _confirmClear(cache),
               style: OutlinedButton.styleFrom(
                 foregroundColor: AppColors.danger,
-                side: BorderSide(color: AppColors.danger.withOpacity(0.5)),
+                side: BorderSide(color: AppColors.danger.withValues(alpha: 0.5)),
                 padding: const EdgeInsets.symmetric(vertical: 12),
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(12),
@@ -405,7 +405,7 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                 decoration: BoxDecoration(
-                  color: AppColors.accent.withOpacity(0.14),
+                  color: AppColors.accent.withValues(alpha: 0.14),
                   borderRadius: BorderRadius.circular(999),
                 ),
                 child: const Text(
@@ -596,7 +596,7 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                 decoration: BoxDecoration(
-                  color: badgeColor.withOpacity(0.14),
+                  color: badgeColor.withValues(alpha: 0.14),
                   borderRadius: BorderRadius.circular(999),
                 ),
                 child: Text(
@@ -694,7 +694,7 @@ class _PresetChip extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
         decoration: BoxDecoration(
           color: selected
-              ? AppColors.accent.withOpacity(0.22)
+              ? AppColors.accent.withValues(alpha: 0.22)
               : AppColors.surfaceHigh,
           borderRadius: BorderRadius.circular(999),
           border: Border.all(
