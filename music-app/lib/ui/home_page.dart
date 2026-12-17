@@ -13,6 +13,7 @@ import '../services/p2p_connection.dart';
 import '../services/player_controller.dart';
 import 'cache_sheet.dart';
 import 'filter_sheet.dart';
+import 'history_page.dart';
 import 'player_bar.dart';
 import 'profile_drawer.dart';
 import 'tag_editor_sheet.dart';
@@ -503,6 +504,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     await showCacheSheet(context, controller: widget.controller);
   }
 
+  Future<void> _openPlaybackHistory() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PlaybackHistoryPage(controller: widget.controller),
+      ),
+    );
+  }
+
   void _toggleProfileDrawer() {
     FocusManager.instance.primaryFocus?.unfocus();
     final state = _profileScaffoldKey.currentState;
@@ -517,6 +526,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void _handleProfileAction(ProfileAction action) {
     _profileScaffoldKey.currentState?.closeDrawer();
     switch (action) {
+      case ProfileAction.history:
+        unawaited(_openPlaybackHistory());
+        break;
       case ProfileAction.favorites:
         _showFavorites();
         break;

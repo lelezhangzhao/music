@@ -12,6 +12,7 @@ import 'bluetooth_autoplay.dart';
 import 'connection_manager.dart';
 import 'play_queue.dart';
 import 'playback_fader.dart';
+import 'playback_history.dart';
 import 'playback_volume.dart';
 
 /// 播放队列与播放器状态管理。播放器访问的是流代理地址：
@@ -22,6 +23,7 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     required this.proxy,
     required this.proxyReady,
     this.cache,
+    this.history,
     SharedPreferences? prefs,
     String? snapshotKey,
     PlaybackMode initialMode = PlaybackMode.sequential,
@@ -76,6 +78,7 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
   final StreamProxy proxy;
   final Future<void> proxyReady;
   final AudioCache? cache;
+  final PlaybackHistory? history;
   final SharedPreferences? _prefs;
   final String? _snapshotKey;
   final PlaybackQueue _queue;
@@ -350,6 +353,7 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
       unawaited(_fader.fadeIn(target: volume));
       // 记录播放次数/时间，并在后台把这首歌缓存到本机（下次直接本地播放）
       cache?.recordPlayback(track, connection.ensureTunnel);
+      history?.record(track);
     } catch (e) {
       if (_disposed || seq != _playSequence) return;
       loading = false;

@@ -17,6 +17,7 @@ import 'lyrics_controller.dart';
 import 'media/media_session.dart';
 import 'play_queue.dart';
 import 'player_controller.dart';
+import 'playback_history.dart';
 import 'poweramp_playlist.dart';
 import 'poweramp_playlist_writer.dart';
 import 'stream_keepalive.dart';
@@ -43,6 +44,9 @@ class AppController extends ChangeNotifier {
   AudioCache? audioCache;
   AppUpdateController? _update;
   int sessionKey = 0;
+
+  /// 本地播放记录（设备级，登录/退出不重建）。
+  PlaybackHistory? playbackHistory;
 
   AppUpdateController? get update => _update;
 
@@ -81,6 +85,7 @@ class AppController extends ChangeNotifier {
     unawaited(_update!.initialize());
     // 本地音频缓存与歌词二级缓存跨账号共享（设备级），只创建一次
     audioCache ??= createAudioCache();
+    playbackHistory ??= PlaybackHistory(prefs: _prefs);
     final savedServer = _prefs?.getString('server_url');
     final savedToken = _prefs?.getString('token');
     final savedUser = _prefs?.getString('username');
@@ -164,6 +169,7 @@ class AppController extends ChangeNotifier {
       proxy: streamProxy,
       proxyReady: proxyReady,
       cache: audioCache,
+      history: playbackHistory,
       prefs: _prefs,
       snapshotKey: 'playback::${client.baseUrl}::$user',
       initialMode: initialMode,
@@ -414,6 +420,8 @@ class AppController extends ChangeNotifier {
     _disposeSession();
     _update?.dispose();
     _update = null;
+    playbackHistory?.dispose();
+    playbackHistory = null;
     super.dispose();
   }
 }

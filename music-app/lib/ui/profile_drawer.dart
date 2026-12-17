@@ -9,7 +9,7 @@ import 'cache_sheet.dart';
 import 'theme.dart';
 
 /// 左侧「我的」侧边栏里可触发的动作，由首页统一分发。
-enum ProfileAction { favorites, cache, update, logout }
+enum ProfileAction { history, favorites, cache, update, logout }
 
 class ProfileDrawer extends StatelessWidget {
   const ProfileDrawer({
@@ -39,11 +39,13 @@ class ProfileDrawer extends StatelessWidget {
     final cache = controller.audioCache;
     final update = controller.update;
     final connection = controller.connection;
+    final history = controller.playbackHistory;
     final listenables = <Listenable>[
       controller,
       if (cache != null) cache,
       if (update != null) update,
       if (connection != null) connection,
+      if (history != null) history,
     ];
     return Drawer(
       width: width,
@@ -93,6 +95,7 @@ class _ProfileDrawerBody extends StatelessWidget {
     final server = _serverHost(controller.api?.baseUrl ?? controller.serverUrl ?? '');
     final username = controller.username ?? '未登录';
     final favorites = controller.favorites.length;
+    final historyCount = controller.playbackHistory?.length ?? 0;
     final cacheSupported = stats?.supported == true;
     final entryCount = cacheSupported ? '${stats!.entryCount} 首' : '—';
     final usedBytes = cacheSupported ? formatCacheBytes(stats!.usedBytes) : '—';
@@ -199,6 +202,16 @@ class _ProfileDrawerBody extends StatelessWidget {
                         title: '我的收藏',
                         subtitle: '$favorites 首',
                         onTap: () => onAction(ProfileAction.favorites),
+                      ),
+                      _rowDivider(),
+                      _ActionRow(
+                        icon: Icons.history_rounded,
+                        iconColor: AppColors.accent2,
+                        title: '播放记录',
+                        subtitle: historyCount == 0
+                            ? '暂无播放记录'
+                            : '最近 $historyCount 条',
+                        onTap: () => onAction(ProfileAction.history),
                       ),
                       _rowDivider(),
                       _ActionRow(
