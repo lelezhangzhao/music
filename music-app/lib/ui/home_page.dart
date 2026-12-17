@@ -13,6 +13,7 @@ import '../services/player_controller.dart';
 import 'cache_sheet.dart';
 import 'filter_sheet.dart';
 import 'player_bar.dart';
+import 'profile_sheet.dart';
 import 'tag_editor_sheet.dart';
 import 'theme.dart';
 import 'update_sheet.dart';
@@ -440,6 +441,42 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     await showCacheSheet(context, controller: widget.controller);
   }
 
+  Future<void> _openProfileSheet() async {
+    final action = await showProfileSheet(
+      context,
+      controller: widget.controller,
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case ProfileAction.favorites:
+        _showFavorites();
+        break;
+      case ProfileAction.cache:
+        await _openCacheSheet();
+        break;
+      case ProfileAction.update:
+        await _openUpdateSheet();
+        break;
+      case ProfileAction.logout:
+        await _confirmLogout();
+        break;
+    }
+  }
+
+  /// 切换到「我的收藏」视图：清空其它筛选条件只保留收藏过滤。
+  void _showFavorites() {
+    _debounce?.cancel();
+    _searchCtrl.clear();
+    setState(() {
+      _filter.clearDimensions();
+      _filter.query = '';
+      _filter.favoritesOnly = true;
+      _selecting = false;
+      _selectedIds.clear();
+    });
+    unawaited(_applyFilter());
+  }
+
   Future<void> _openUpdateSheet() async {
     final update = widget.controller.update;
     if (update == null) return;
@@ -534,13 +571,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       padding: const EdgeInsets.fromLTRB(16, 12, 6, 6),
       child: Row(
         children: [
-          ClipRRect(
+          Material(
+            color: Colors.transparent,
             borderRadius: BorderRadius.circular(11),
-            child: Image.asset(
-              'assets/logo.png',
-              width: 40,
-              height: 40,
-              fit: BoxFit.cover,
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: () => unawaited(_openProfileSheet()),
+              child: Ink.image(
+                image: const AssetImage('assets/logo.png'),
+                width: 40,
+                height: 40,
+                fit: BoxFit.cover,
+              ),
             ),
           ),
           const SizedBox(width: 12),
