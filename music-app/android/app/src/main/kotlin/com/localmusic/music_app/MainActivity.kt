@@ -3,10 +3,10 @@ package com.localmusic.music_app
 import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
-import io.flutter.embedding.android.FlutterActivity
+import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 
-class MainActivity : FlutterActivity() {
+class MainActivity : AudioServiceActivity() {
     private var initialWidgetControl: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -40,6 +40,11 @@ class MainActivity : FlutterActivity() {
             applicationContext,
             flutterEngine.dartExecutor.binaryMessenger,
         )
+        NotificationPermissionBridge.attach(
+            applicationContext,
+            this,
+            flutterEngine.dartExecutor.binaryMessenger,
+        )
         initialWidgetControl = null
     }
 
@@ -54,11 +59,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
-        WidgetBridge.detach()
-        StorageBridge.detach()
-        StreamServiceBridge.detach()
-        AudioRouteBridge.detach()
-        UpdateBridge.detach()
+        // audio_service 的共享 FlutterEngine 在 Activity 销毁后仍由前台服务保活，
+        // 其余桥保持注册，后台播放时小部件按钮、断蓝牙自动暂停等控制仍可用。
+        NotificationPermissionBridge.clearActivity()
         super.cleanUpFlutterEngine(flutterEngine)
     }
 }

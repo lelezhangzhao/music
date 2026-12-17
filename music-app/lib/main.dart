@@ -3,18 +3,22 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'services/app_controller.dart';
+import 'services/media/media_session.dart';
 import 'services/widget_sync.dart';
 import 'ui/home_page.dart';
 import 'ui/login_page.dart';
 import 'ui/theme.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const MusicApp());
+  final mediaSession = await initMediaSession();
+  runApp(MusicApp(mediaSession: mediaSession));
 }
 
 class MusicApp extends StatefulWidget {
-  const MusicApp({super.key});
+  const MusicApp({super.key, this.mediaSession});
+
+  final MediaSessionHandle? mediaSession;
 
   @override
   State<MusicApp> createState() => _MusicAppState();
@@ -27,7 +31,7 @@ class _MusicAppState extends State<MusicApp> {
   @override
   void initState() {
     super.initState();
-    _controller = AppController();
+    _controller = AppController(mediaSession: widget.mediaSession);
     _widgetSync = WidgetSync(_controller);
     unawaited(_controller.init());
   }

@@ -15,6 +15,7 @@ import 'audio_route.dart';
 import 'bluetooth_autoplay.dart';
 import 'connection_manager.dart';
 import 'lyrics_controller.dart';
+import 'media/media_session.dart';
 import 'play_queue.dart';
 import 'player_controller.dart';
 import 'poweramp_playlist.dart';
@@ -23,6 +24,11 @@ import 'stream_keepalive.dart';
 
 /// 应用级状态：登录会话、连接管理器、流代理、播放器与本地收藏。
 class AppController extends ChangeNotifier {
+  AppController({this.mediaSession});
+
+  /// 系统媒体会话（Android 通知栏/锁屏播放控制），非 Android 为 null。
+  final MediaSessionHandle? mediaSession;
+
   SharedPreferences? _prefs;
   bool _disposed = false;
 
@@ -169,6 +175,7 @@ class AppController extends ChangeNotifier {
     proxy = streamProxy;
     player = playerController;
     lyrics = lyricsController;
+    mediaSession?.attach(playerController);
     final routeMonitor = createAudioRouteMonitor();
     final bluetoothCoordinator = BluetoothPlaybackCoordinator(
       monitor: routeMonitor,
@@ -357,6 +364,8 @@ class AppController extends ChangeNotifier {
   }
 
   void _disposeSession() {
+    mediaSession?.detach();
+
     final oldBluetooth = _bluetoothCoordinator;
     _bluetoothCoordinator = null;
     oldBluetooth?.dispose();
