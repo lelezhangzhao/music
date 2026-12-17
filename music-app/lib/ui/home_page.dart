@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 
 import '../cache/audio_cache.dart';
 import '../models/models.dart';
@@ -30,6 +31,8 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final TextEditingController _searchCtrl = TextEditingController();
   final ScrollController _scrollCtrl = ScrollController();
+  final GlobalKey<RefreshIndicatorState> _refreshKey =
+      GlobalKey<RefreshIndicatorState>();
   final GlobalKey<ScaffoldState> _profileScaffoldKey =
       GlobalKey<ScaffoldState>();
   Timer? _debounce;
@@ -49,8 +52,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _lastPlayerKey = '';
   bool _selecting = false;
   final Set<String> _selectedIds = <String>{};
+  bool _showScrollTop = false;
 
   static const int _pageSize = 60;
+  static const double _scrollTopThreshold = 480;
   static bool _notificationChecked = false;
 
   @override
@@ -257,6 +262,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _loadingMore = false;
         _listError = null;
       });
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncScrollTopButton());
       return;
     }
     final seq = ++_requestSeq;
@@ -291,6 +297,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _loadingMore = false;
         _listError = null;
       });
+      if (reset) {
+        WidgetsBinding.instance
+            .addPostFrameCallback((_) => _syncScrollTopButton());
+      }
     } catch (e) {
       if (!mounted || seq != _requestSeq) return;
       setState(() {
@@ -325,6 +335,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   void _onScroll() {
+    _syncScrollTopButton();
     if (_loading || _loadingMore || _listError != null) return;
     if (_tracks.length >= _total) return;
     final scroll = _scrollCtrl;
@@ -333,6 +344,55 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (position.pixels >= position.maxScrollExtent - 400) {
       _loadTracks(reset: false);
     }
+  }
+
+  /// 列表滚动超过阈值时显示右下角「顶部 | 刷新」悬浮胶囊。
+  void _syncScrollTopButton() {
+    if (!mounted) return;
+    final visible =
+        _scrollCtrl.hasClients && _scrollCtrl.offset > _scrollTopThreshold;
+    if (visible == _showScrollTop) return;
+    // 列表重置导致滚动位置在布局阶段被修正时，推迟到帧后再 setState。
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance
+          .addPostFrameCallback((_) => _syncScrollTopButton());
+      return;
+    }
+    setState(() => _showScrollTop = visible);
+  }
+
+  Future<void> _scrollToTop() async {
+    final scroll = _scrollCtrl;
+    if (!scroll.hasClients) return;
+    final position = scroll.position;
+    final target = position.minScrollExtent;
+    if (position.pixels <= target + 0.5) return;
+    // 超过 4 屏的超长列表直接跳顶，避免长距离滚动卡顿。
+    if (position.pixels - target > position.viewportDimension * 4) {
+      scroll.jumpTo(target);
+      return;
+    }
+    await scroll.animateTo(
+      target,
+      duration: const Duration(milliseconds: 280),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
+  void _backToTop() {
+    unawaited(_scrollToTop());
+  }
+
+  Future<void> _backToTopAndRefresh() async {
+    await _scrollToTop();
+    if (!mounted) return;
+    final indicator = _refreshKey.currentState;
+    if (indicator == null) {
+      await _refresh();
+      return;
+    }
+    unawaited(indicator.show());
   }
 
   Future<void> _refresh() async {
@@ -1044,37 +1104,98 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ),
       );
     }
-    return RefreshIndicator(
-      color: AppColors.accent,
-      backgroundColor: AppColors.surfaceHigh,
-      onRefresh: _refresh,
-      child: ListView.builder(
-        controller: _scrollCtrl,
-        physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(12, 2, 12, 16),
-        itemCount: _tracks.length + 1,
-        itemBuilder: (context, index) {
-          if (index >= _tracks.length) {
-            return _buildFooter(_tracks.length);
-          }
-          final track = _tracks[index];
-          final isCurrent = player.current?.id == track.id;
-          return _TrackTile(
-            track: track,
-            index: index,
-            isCurrent: isCurrent,
-            isPlaying: isCurrent && player.playing,
-            isFavorite: controller.isFavorite(track.id),
-            selecting: _selecting,
-            selected: _selectedIds.contains(track.id),
-            onTap: () =>
-                _selecting ? _toggleSelect(track) : _playTrack(track),
-            onLongPress: () => _editTags([track]),
-            onToggleFavorite: () => _toggleFavorite(track),
-            onEditTags: () => _editTags([track]),
-            onStartSelect: () => _toggleSelect(track),
-          );
-        },
+    return Stack(
+      children: [
+        RefreshIndicator(
+          key: _refreshKey,
+          color: AppColors.accent,
+          backgroundColor: AppColors.surfaceHigh,
+          onRefresh: _refresh,
+          child: ListView.builder(
+            controller: _scrollCtrl,
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(12, 2, 12, 72),
+            itemCount: _tracks.length + 1,
+            itemBuilder: (context, index) {
+              if (index >= _tracks.length) {
+                return _buildFooter(_tracks.length);
+              }
+              final track = _tracks[index];
+              final isCurrent = player.current?.id == track.id;
+              return _TrackTile(
+                track: track,
+                index: index,
+                isCurrent: isCurrent,
+                isPlaying: isCurrent && player.playing,
+                isFavorite: controller.isFavorite(track.id),
+                selecting: _selecting,
+                selected: _selectedIds.contains(track.id),
+                onTap: () =>
+                    _selecting ? _toggleSelect(track) : _playTrack(track),
+                onLongPress: () => _editTags([track]),
+                onToggleFavorite: () => _toggleFavorite(track),
+                onEditTags: () => _editTags([track]),
+                onStartSelect: () => _toggleSelect(track),
+              );
+            },
+          ),
+        ),
+        Positioned(
+          right: 16,
+          bottom: 16,
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 150),
+            switchInCurve: Curves.easeOut,
+            switchOutCurve: Curves.easeIn,
+            transitionBuilder: (child, animation) => FadeTransition(
+              opacity: animation,
+              child: ScaleTransition(
+                scale: Tween<double>(begin: 0.9, end: 1).animate(animation),
+                alignment: Alignment.bottomRight,
+                child: child,
+              ),
+            ),
+            child: _showScrollTop && !_selecting
+                ? _buildScrollTopBar()
+                : const SizedBox.shrink(),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildScrollTopBar() {
+    return Material(
+      key: const ValueKey('scroll-top-bar'),
+      color: AppColors.surfaceHigh,
+      elevation: 8,
+      shadowColor: Colors.black.withOpacity(0.5),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(22),
+        side: BorderSide(
+          color: AppColors.accent.withOpacity(0.85),
+          width: 1.6,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _ScrollTopSegment(
+            icon: Icons.arrow_upward_rounded,
+            label: '顶部',
+            tooltip: '回到顶部',
+            onTap: _backToTop,
+          ),
+          Container(width: 1, height: 20, color: AppColors.border),
+          _ScrollTopSegment(
+            icon: Icons.refresh_rounded,
+            label: '刷新',
+            tooltip: '回到顶部并刷新歌单',
+            color: const Color(0xFFC4B5FD),
+            onTap: _backToTopAndRefresh,
+          ),
+        ],
       ),
     );
   }
@@ -1609,6 +1730,55 @@ class _TrackTile extends StatelessWidget {
                     ],
                   ),
                 ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ScrollTopSegment extends StatelessWidget {
+  const _ScrollTopSegment({
+    required this.icon,
+    required this.label,
+    required this.tooltip,
+    required this.onTap,
+    this.color = AppColors.textPrimary,
+  });
+
+  final IconData icon;
+  final String label;
+  final String tooltip;
+  final VoidCallback onTap;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: Semantics(
+        button: true,
+        label: tooltip,
+        excludeSemantics: true,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 17, color: color),
+                const SizedBox(width: 4),
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: color,
+                  ),
+                ),
               ],
             ),
           ),
