@@ -71,9 +71,9 @@ APKSIGNER="$BUILD_TOOLS/apksigner"
 
 # 解析 APK 版本信息
 BADGING="$("$AAPT2" dump badging "$APK" 2>/dev/null | awk 'NR==1{print}')"
-PACKAGE_NAME="$(echo "$BADGING" | sed -nE "s/.*name='([^']+)'.*/\1/p")"
-VERSION_CODE="$(echo "$BADGING" | sed -nE "s/.*versionCode='([^']+)'.*/\1/p")"
-VERSION_NAME="$(echo "$BADGING" | sed -nE "s/.*versionName='([^']+)'.*/\1/p")"
+PACKAGE_NAME="$(echo "$BADGING" | sed -nE "s/^package: name='([^']+)'.*/\1/p")"
+VERSION_CODE="$(echo "$BADGING" | sed -nE "s/.* versionCode='([^']+)'.*/\1/p")"
+VERSION_NAME="$(echo "$BADGING" | sed -nE "s/.* versionName='([^']+)'.*/\1/p")"
 if [[ -z "$PACKAGE_NAME" || -z "$VERSION_CODE" || -z "$VERSION_NAME" ]]; then
   echo "错误：无法从 APK 解析包名/版本：$BADGING" >&2
   exit 1
