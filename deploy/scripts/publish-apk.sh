@@ -70,7 +70,7 @@ AAPT2="$BUILD_TOOLS/aapt2"
 APKSIGNER="$BUILD_TOOLS/apksigner"
 
 # 解析 APK 版本信息
-BADGING="$("$AAPT2" dump badging "$APK" | head -1)"
+BADGING="$("$AAPT2" dump badging "$APK" 2>/dev/null | awk 'NR==1{print}')"
 PACKAGE_NAME="$(echo "$BADGING" | sed -nE "s/.*name='([^']+)'.*/\1/p")"
 VERSION_CODE="$(echo "$BADGING" | sed -nE "s/.*versionCode='([^']+)'.*/\1/p")"
 VERSION_NAME="$(echo "$BADGING" | sed -nE "s/.*versionName='([^']+)'.*/\1/p")"
@@ -89,7 +89,7 @@ if ! "$APKSIGNER" verify --print-certs "$APK" >/tmp/apksigner-publish.out 2>/tmp
   cat /tmp/apksigner-publish.err >&2
   exit 1
 fi
-SIGNER_SHA="$(sed -nE 's/^Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]{64}).*/\1/p' /tmp/apksigner-publish.out | head -1 | tr 'A-F' 'a-f')"
+SIGNER_SHA="$(sed -nE 's/^Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]{64}).*/\1/p' /tmp/apksigner-publish.out | awk 'NR==1{print}' | tr 'A-F' 'a-f')"
 if [[ -z "$SIGNER_SHA" ]]; then
   echo "错误：无法读取 APK 签名证书 SHA-256" >&2
   cat /tmp/apksigner-publish.out >&2
@@ -120,7 +120,7 @@ ssh "${SSH_OPTS[@]}" "$HOST" "sudo -n install -d -m 755 /opt/music-server && sud
 
 if [[ -n "$SEED" ]]; then
   if [[ ! -f "$SEED" ]]; then echo "错误：--seed 文件不存在：$SEED" >&2; exit 1; fi
-  SEED_BADGING="$("$AAPT2" dump badging "$SEED" | head -1)"
+  SEED_BADGING="$("$AAPT2" dump badging "$SEED" 2>/dev/null | awk 'NR==1{print}')"
   SEED_CODE="$(echo "$SEED_BADGING" | sed -nE "s/.*versionCode='([^']+)'.*/\1/p")"
   if [[ ! "$SEED_CODE" =~ ^[0-9]+$ ]]; then echo "错误：无法解析 --seed APK 的 versionCode" >&2; exit 1; fi
   REMOTE_TMP_SEED="/tmp/music-apk-seed-$$.apk"
@@ -152,7 +152,7 @@ ssh "${SSH_OPTS[@]}" "$HOST" "$REMOTE_CMD && sudo -n chown -R music:music '$RELE
 
 echo "验证线上发布接口 ..."
 LATEST_JSON="$(curl -fsS "$PUBLIC_BASE/api/v1/app/release/latest")"
-echo "$LATEST_JSON" | python3 -m json.tool | head -60
+echo "$LATEST_JSON" | python3 -m json.tool
 echo "$LATEST_JSON" | python3 -c '
 import json, sys
 m = json.load(sys.stdin)
