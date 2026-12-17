@@ -7,6 +7,7 @@ import '../models/models.dart';
 import '../models/track_filter.dart';
 import '../services/app_controller.dart';
 import '../services/connection_manager.dart';
+import '../services/notification_permission.dart';
 import '../services/p2p_connection.dart';
 import '../services/player_controller.dart';
 import 'cache_sheet.dart';
@@ -47,6 +48,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final Set<String> _selectedIds = <String>{};
 
   static const int _pageSize = 60;
+  static bool _notificationChecked = false;
 
   @override
   void initState() {
@@ -195,12 +197,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _bootstrap() async {
+    unawaited(_checkNotificationOnStart());
     unawaited(widget.controller.update?.autoCheck());
     final connection = widget.controller.connection;
     if (connection != null && !connection.isConnected) {
       unawaited(connection.connect());
     }
     await Future.wait([_loadTracks(reset: true), _loadFacets()]);
+  }
+
+  /// 打开 App 时检测通知是否被系统允许，未允许则跳转系统通知设置页让用户点允许。
+  /// 每次进程启动只检测一次，避免从设置页返回后反复跳转。
+  Future<void> _checkNotificationOnStart() async {
+    if (_notificationChecked) return;
+    _notificationChecked = true;
+    try {
+      if (await isNotificationEnabled()) return;
+      await openNotificationSettings();
+    } catch (_) {
+      // 检测/跳转失败不影响主流程
+    }
   }
 
   Future<void> _loadFacets() async {
