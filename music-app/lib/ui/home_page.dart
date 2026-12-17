@@ -13,7 +13,7 @@ import '../services/player_controller.dart';
 import 'cache_sheet.dart';
 import 'filter_sheet.dart';
 import 'player_bar.dart';
-import 'profile_sheet.dart';
+import 'profile_drawer.dart';
 import 'tag_editor_sheet.dart';
 import 'theme.dart';
 import 'update_sheet.dart';
@@ -30,6 +30,8 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final TextEditingController _searchCtrl = TextEditingController();
   final ScrollController _scrollCtrl = ScrollController();
+  final GlobalKey<ScaffoldState> _profileScaffoldKey =
+      GlobalKey<ScaffoldState>();
   Timer? _debounce;
   AudioCache? _watchedCache;
   bool _storagePromptShown = false;
@@ -441,24 +443,31 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     await showCacheSheet(context, controller: widget.controller);
   }
 
-  Future<void> _openProfileSheet() async {
-    final action = await showProfileSheet(
-      context,
-      controller: widget.controller,
-    );
-    if (!mounted || action == null) return;
+  void _toggleProfileDrawer() {
+    FocusManager.instance.primaryFocus?.unfocus();
+    final state = _profileScaffoldKey.currentState;
+    if (state == null) return;
+    if (state.isDrawerOpen) {
+      state.closeDrawer();
+    } else {
+      state.openDrawer();
+    }
+  }
+
+  void _handleProfileAction(ProfileAction action) {
+    _profileScaffoldKey.currentState?.closeDrawer();
     switch (action) {
       case ProfileAction.favorites:
         _showFavorites();
         break;
       case ProfileAction.cache:
-        await _openCacheSheet();
+        unawaited(_openCacheSheet());
         break;
       case ProfileAction.update:
-        await _openUpdateSheet();
+        unawaited(_openUpdateSheet());
         break;
       case ProfileAction.logout:
-        await _confirmLogout();
+        unawaited(_confirmLogout());
         break;
     }
   }
@@ -522,6 +531,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
     final chips = _allChips();
     return Scaffold(
+      key: _profileScaffoldKey,
+      drawer: ProfileDrawer(
+        controller: controller,
+        onAction: _handleProfileAction,
+        onClose: () => _profileScaffoldKey.currentState?.closeDrawer(),
+      ),
+      drawerScrimColor: const Color(0x990B0D12),
       body: Container(
         decoration: const BoxDecoration(
           gradient: LinearGradient(
@@ -576,7 +592,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             borderRadius: BorderRadius.circular(11),
             clipBehavior: Clip.antiAlias,
             child: InkWell(
-              onTap: () => unawaited(_openProfileSheet()),
+              onTap: _toggleProfileDrawer,
               child: Ink.image(
                 image: const AssetImage('assets/logo.png'),
                 width: 40,
