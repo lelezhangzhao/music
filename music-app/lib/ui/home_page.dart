@@ -78,6 +78,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         // 忽略无法解析的历史筛选
       }
     }
+    final restoredQuery = _filter.query;
+    if (restoredQuery.isNotEmpty) {
+      _searchCtrl.value = TextEditingValue(
+        text: restoredQuery,
+        selection: TextSelection.collapsed(offset: restoredQuery.length),
+      );
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) => _bootstrap());
   }
 
@@ -98,6 +105,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      // 切后台/退到后台时立即落盘播放进度，防止进程被回收或覆盖安装后丢失。
+      widget.controller.player?.persistSnapshot();
+    }
     // 从系统授权页返回后重新检测缓存目录（内部存储/Music/yue）。
     if (state == AppLifecycleState.resumed) {
       widget.controller.audioCache?.reloadLocation();

@@ -42,6 +42,13 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     _posSub = _player.onPositionChanged.listen((p) {
       if (_disposed) return;
       position = p;
+      // 播放中按固定步进落盘进度，避免进程被系统/安装更新直接杀掉时
+      // 只能恢复到上次暂停或起播时的位置。
+      if (playing &&
+          (p.inMilliseconds - _lastPersistedPositionMs).abs() >=
+              _positionPersistStepMs) {
+        _persistSnapshotNow();
+      }
       notifyListeners();
     });
     _durSub = _player.onDurationChanged.listen((d) {
@@ -71,6 +78,7 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
 
   static const int _maxPersistedQueue = 300;
   static const Duration _persistDelay = Duration(milliseconds: 500);
+  static const int _positionPersistStepMs = 5000;
   static const String _volumePrefsKey = 'player_volume_percent';
   static const String _lastAudiblePrefsKey = 'player_volume_last_audible';
 
@@ -105,6 +113,7 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
   bool _pausing = false;
   int _playSequence = 0;
   Timer? _persistTimer;
+  int _lastPersistedPositionMs = 0;
 
   List<Track> get queue => _queue.tracks;
   int get queueIndex => _queue.currentIndex;
@@ -250,6 +259,7 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     notifyListeners();
     try {
       await _player.seek(clamped);
+      _persistSnapshotNow();
     } catch (e) {
       error = '跳转失败：$e';
       notifyListeners();
@@ -402,6 +412,7 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
       current = _queue.current;
       final posMs = (map['position_ms'] as num?)?.toInt() ?? 0;
       position = Duration(milliseconds: posMs < 0 ? 0 : posMs);
+      _lastPersistedPositionMs = position.inMilliseconds;
       duration = current != null && current!.duration > 0
           ? Duration(milliseconds: (current!.duration * 1000).round())
           : Duration.zero;
@@ -419,9 +430,13 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     _persistTimer = Timer(_persistDelay, _persistSnapshotNow);
   }
 
+  /// 立即持久化当前播放队列与进度（应用切后台/退出前调用）。
+  void persistSnapshot() => _persistSnapshotNow();
+
   void _persistSnapshotNow() {
     _persistTimer?.cancel();
     _persistTimer = null;
+    _lastPersistedPositionMs = position.inMilliseconds;
     final prefs = _prefs;
     final key = _snapshotKey;
     if (prefs == null || key == null) return;

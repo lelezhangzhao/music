@@ -264,6 +264,7 @@ class TrackFilter {
   }
 
   Map<String, dynamic> toJson() => {
+        'query': query.trim(),
         'artists': artists.toList(),
         'categories': categories.toList(),
         'langs': langs.toList(),
@@ -298,7 +299,9 @@ class TrackFilter {
   factory TrackFilter.fromJson(Map<String, dynamic> json) {
     final sort = (json['sort'] ?? 'default').toString();
     final validSort = kSortOptions.any((o) => o.value == sort) ? sort : 'default';
+    final query = (json['query'] ?? '').toString().trim();
     return TrackFilter(
+      query: query,
       artists: _stringList(json['artists']).toSet(),
       categories: _stringList(json['categories']).toSet(),
       langs: _stringList(json['langs']).toSet(),
