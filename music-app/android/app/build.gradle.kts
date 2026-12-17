@@ -46,3 +46,8 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // FileProvider：应用内热更新时把私有目录里的 APK 授权给系统安装器读取
+    implementation("androidx.core:core:1.13.1")
+}

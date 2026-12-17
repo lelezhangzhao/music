@@ -110,6 +110,7 @@ class WidgetSync {
       'lyric_schedule': schedule,
       'ext': hasTrack ? track.ext.toUpperCase() : '',
       'playing': hasTrack && (player?.playing ?? false),
+      'play_mode': player?.mode.name ?? 'sequential',
       'position_ms': hasTrack ? position.inMilliseconds : 0,
       'duration_ms': hasTrack ? (player?.duration.inMilliseconds ?? 0) : 0,
     };
@@ -124,6 +125,7 @@ class WidgetSync {
       state['lyric_schedule'],
       state['ext'],
       state['playing'],
+      state['play_mode'],
       state['duration_ms'],
     ]);
   }
@@ -219,6 +221,9 @@ class WidgetSync {
       case 'toggle':
         if (player.current == null) return;
         unawaited(player.toggle());
+        break;
+      case 'mode':
+        player.cycleMode();
         break;
     }
   }

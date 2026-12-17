@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import '../models/app_release.dart';
 import '../models/models.dart';
 
 class ApiException implements Exception {
@@ -257,6 +258,31 @@ class ApiClient {
     if (resp.statusCode != 200) _throwHttp(resp);
     final map = await _decodeMap(resp);
     return ConnectSession.fromJson(map);
+  }
+
+  /// 获取最新 App 发布清单（热更新）；服务端尚未发布时返回 null。
+  Future<AppReleaseInfo?> latestAppRelease() async {
+    final resp = await _http
+        .get(_uri('/api/v1/app/release/latest'), headers: _headers())
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode == 404) return null;
+    if (resp.statusCode != 200) _throwHttp(resp);
+    final map = await _decodeMap(resp);
+    return AppReleaseInfo.fromJson(map);
+  }
+
+  /// 把发布清单里的相对 API 路径解析成完整 URL（保留 baseUrl 路径前缀）。
+  Uri resolveApiUri(String path) {
+    final trimmed = path.trim();
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return Uri.parse(trimmed);
+    }
+    final normalized = trimmed.startsWith('/') ? trimmed : '/$trimmed';
+    final parsed = Uri.parse(normalized);
+    return _uri(
+      parsed.path,
+      parsed.hasQuery ? parsed.queryParameters : null,
+    );
   }
 
   /// 把 server 返回的相对信号路径解析成完整的 ws(s):// 地址。

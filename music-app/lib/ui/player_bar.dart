@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../services/lyrics_controller.dart';
+import '../services/play_queue.dart';
 import '../services/player_controller.dart';
 import 'lyrics_page.dart';
 import 'theme.dart';
@@ -135,6 +136,31 @@ class _PlayerBarState extends State<PlayerBar> {
                     ),
                   ),
                   IconButton(
+                    tooltip: '播放模式：${player.mode.label}',
+                    onPressed: () {
+                      player.cycleMode();
+                      ScaffoldMessenger.of(context)
+                        ..hideCurrentSnackBar()
+                        ..showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              '已切换：${player.mode.label}（${player.mode.hint}）',
+                            ),
+                            duration: const Duration(milliseconds: 1600),
+                          ),
+                        );
+                    },
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 34, minHeight: 38),
+                    icon: Icon(
+                      _modeIcon(player.mode),
+                      size: 22,
+                      color: player.mode == PlaybackMode.sequential
+                          ? AppColors.textSecondary
+                          : AppColors.accent2,
+                    ),
+                  ),
+                  IconButton(
                     tooltip: player.muted ? '取消静音' : '静音',
                     onPressed: player.toggleMute,
                     icon: Icon(
@@ -253,11 +279,7 @@ class _PlayerBarState extends State<PlayerBar> {
                         ),
                       ),
                       TextButton(
-                        onPressed: () {
-                          if (player.queue.isNotEmpty) {
-                            player.playFrom(player.queue, player.queueIndex);
-                          }
-                        },
+                        onPressed: player.retryCurrent,
                         child: const Text('重试'),
                       ),
                     ],
@@ -296,4 +318,15 @@ String _formatDuration(Duration duration) {
     return '$hours:${two(minutes)}:${two(seconds)}';
   }
   return '${two(minutes)}:${two(seconds)}';
+}
+
+IconData _modeIcon(PlaybackMode mode) {
+  switch (mode) {
+    case PlaybackMode.sequential:
+      return Icons.playlist_play_rounded;
+    case PlaybackMode.shuffle:
+      return Icons.shuffle_rounded;
+    case PlaybackMode.loopOne:
+      return Icons.repeat_one_rounded;
+  }
 }

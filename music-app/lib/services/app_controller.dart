@@ -10,8 +10,12 @@ import '../lyrics/lyrics_transport.dart';
 import '../models/models.dart';
 import '../stream/stream_proxy.dart';
 import 'api_client.dart';
+import 'app_update_controller.dart';
+import 'audio_route.dart';
+import 'bluetooth_autoplay.dart';
 import 'connection_manager.dart';
 import 'lyrics_controller.dart';
+import 'play_queue.dart';
 import 'player_controller.dart';
 import 'poweramp_playlist.dart';
 import 'poweramp_playlist_writer.dart';
@@ -32,15 +36,22 @@ class AppController extends ChangeNotifier {
   LyricsController? lyrics;
   LyricsRepository? lyricsRepository;
   AudioCache? audioCache;
+  AppUpdateController? _update;
   int sessionKey = 0;
+
+  AppUpdateController? get update => _update;
 
   Future<void>? _proxyReady;
   Future<PowerampPlaylistResult>? _powerampExport;
+  BluetoothPlaybackCoordinator? _bluetoothCoordinator;
 
   bool get exportingPowerampPlaylist => _powerampExport != null;
 
   /// 是否启用「后台保活」前台服务（Poweramp 播放时需要，默认导出播放列表后开启）。
   bool powerampKeepAlive = false;
+
+  /// 是否启用蓝牙耳机自动播放/断开自动暂停（默认开启）。
+  bool bluetoothAutoPlay = true;
 
   final Map<String, Track> favorites = <String, Track>{};
 
@@ -55,6 +66,14 @@ class AppController extends ChangeNotifier {
     powerampKeepAlive = _prefs?.getBool('poweramp_keepalive') ??
         _prefs?.getBool('poweramp_playlist_enabled') ??
         false;
+    bluetoothAutoPlay = _prefs?.getBool('bt_auto_play') ?? true;
+    // 应用热更新控制器：设备级，登录/退出不重建
+    _update ??= AppUpdateController(
+      prefs: _prefs,
+      baseUrlProvider: () =>
+          api?.baseUrl ?? serverUrl ?? _prefs?.getString('server_url'),
+    );
+    unawaited(_update!.initialize());
     // 本地音频缓存与歌词二级缓存跨账号共享（设备级），只创建一次
     audioCache ??= createAudioCache();
     final savedServer = _prefs?.getString('server_url');
@@ -127,11 +146,15 @@ class AppController extends ChangeNotifier {
     final proxyReady = streamProxy.start(manager.ensureTunnel);
     _proxyReady = proxyReady;
     unawaited(proxyReady.then((_) {}, onError: (Object _) {}));
+    final initialMode = parsePlaybackMode(_prefs?.getString('playback_mode'));
     final playerController = PlayerController(
       connection: manager,
       proxy: streamProxy,
       proxyReady: proxyReady,
       cache: audioCache,
+      prefs: _prefs,
+      snapshotKey: 'playback::${client.baseUrl}::$user',
+      initialMode: initialMode,
     );
     final lyricsRepo = LyricsRepository(
       transport: TunnelLyricsTransport(manager.ensureTunnel),
@@ -146,6 +169,14 @@ class AppController extends ChangeNotifier {
     proxy = streamProxy;
     player = playerController;
     lyrics = lyricsController;
+    final routeMonitor = createAudioRouteMonitor();
+    final bluetoothCoordinator = BluetoothPlaybackCoordinator(
+      monitor: routeMonitor,
+      target: playerController,
+      isEnabled: () => bluetoothAutoPlay,
+    );
+    _bluetoothCoordinator = bluetoothCoordinator;
+    unawaited(bluetoothCoordinator.start());
     unawaited(manager.connect());
     // 流代理就绪后：恢复后台保活并静默刷新播放列表（流代理端口每次启动会变）
     unawaited(proxyReady.then((_) async {
@@ -171,6 +202,15 @@ class AppController extends ChangeNotifier {
     try {
       await _prefs?.setBool('poweramp_playlist_enabled', value);
     } catch (_) {}
+  }
+
+  /// 手动开关「蓝牙耳机自动控制」（连接自动播放、断开自动暂停）。
+  Future<void> setBluetoothAutoPlayEnabled(bool value) async {
+    bluetoothAutoPlay = value;
+    try {
+      await _prefs?.setBool('bt_auto_play', value);
+    } catch (_) {}
+    _notify();
   }
 
   /// 手动开关「后台保活」（显示常驻通知，避免切到 Poweramp 后 App 被系统冻结）。
@@ -317,6 +357,10 @@ class AppController extends ChangeNotifier {
   }
 
   void _disposeSession() {
+    final oldBluetooth = _bluetoothCoordinator;
+    _bluetoothCoordinator = null;
+    oldBluetooth?.dispose();
+
     final oldLyrics = lyrics;
     lyrics = null;
     oldLyrics?.dispose();
@@ -353,6 +397,8 @@ class AppController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _disposeSession();
+    _update?.dispose();
+    _update = null;
     super.dispose();
   }
 }

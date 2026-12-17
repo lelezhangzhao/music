@@ -56,6 +56,7 @@ object WidgetBridge {
         val lyricSchedule: List<LyricCue> = emptyList(),
         val ext: String = "",
         val playing: Boolean = false,
+        val playMode: String = "sequential",
         val positionMs: Long = 0L,
         val durationMs: Long = 0L,
         val syncedAtMs: Long = 0L,
@@ -184,6 +185,7 @@ object WidgetBridge {
             .putString("lyric_schedule", encodeSchedule(args["lyric_schedule"]))
             .putString("ext", args["ext"] as? String ?: "")
             .putBoolean("playing", playing)
+            .putString("play_mode", args["play_mode"] as? String ?: "sequential")
             .putLong("position_ms", (args["position_ms"] as? Number)?.toLong() ?: 0L)
             .putLong("duration_ms", (args["duration_ms"] as? Number)?.toLong() ?: 0L)
             .putLong("synced_at_ms", SystemClock.elapsedRealtime())
@@ -202,6 +204,7 @@ object WidgetBridge {
             lyricSchedule = decodeSchedule(prefs.getString("lyric_schedule", null)),
             ext = prefs.getString("ext", null) ?: "",
             playing = prefs.getBoolean("playing", false),
+            playMode = prefs.getString("play_mode", null) ?: "sequential",
             positionMs = prefs.getLong("position_ms", 0L),
             durationMs = prefs.getLong("duration_ms", 0L),
             syncedAtMs = prefs.getLong("synced_at_ms", 0L),
@@ -374,6 +377,14 @@ object WidgetBridge {
             R.id.widget_play_icon,
             if (state.playing) R.drawable.ic_widget_pause else R.drawable.ic_widget_play,
         )
+        views.setImageViewResource(
+            R.id.widget_mode_icon,
+            when (state.playMode) {
+                "shuffle" -> R.drawable.ic_widget_mode_shuffle
+                "loopOne" -> R.drawable.ic_widget_mode_repeat_one
+                else -> R.drawable.ic_widget_mode_sequential
+            },
+        )
 
         val openPending = openPendingIntent(context)
         val live = hasChannel()
@@ -385,10 +396,12 @@ object WidgetBridge {
             views.setOnClickPendingIntent(R.id.widget_prev, controlPending(context, 101, "prev", live))
             views.setOnClickPendingIntent(R.id.widget_play, controlPending(context, 102, "toggle", live))
             views.setOnClickPendingIntent(R.id.widget_next, controlPending(context, 103, "next", live))
+            views.setOnClickPendingIntent(R.id.widget_mode, controlPending(context, 104, "mode", live))
         } else {
             views.setOnClickPendingIntent(R.id.widget_prev, openPending)
             views.setOnClickPendingIntent(R.id.widget_play, openPending)
             views.setOnClickPendingIntent(R.id.widget_next, openPending)
+            views.setOnClickPendingIntent(R.id.widget_mode, openPending)
         }
         return views
     }

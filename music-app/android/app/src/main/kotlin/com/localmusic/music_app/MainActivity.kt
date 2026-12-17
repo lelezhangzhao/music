@@ -32,6 +32,14 @@ class MainActivity : FlutterActivity() {
             applicationContext,
             flutterEngine.dartExecutor.binaryMessenger,
         )
+        AudioRouteBridge.attach(
+            applicationContext,
+            flutterEngine.dartExecutor.binaryMessenger,
+        )
+        UpdateBridge.attach(
+            applicationContext,
+            flutterEngine.dartExecutor.binaryMessenger,
+        )
         initialWidgetControl = null
     }
 
@@ -49,6 +57,8 @@ class MainActivity : FlutterActivity() {
         WidgetBridge.detach()
         StorageBridge.detach()
         StreamServiceBridge.detach()
+        AudioRouteBridge.detach()
+        UpdateBridge.detach()
         super.cleanUpFlutterEngine(flutterEngine)
     }
 }

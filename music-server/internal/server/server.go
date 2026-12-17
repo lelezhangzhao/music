@@ -64,6 +64,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/library/tags", s.userAuth(s.handleDeleteTag))
 	mux.HandleFunc("POST /api/v1/connect/session", s.userAuth(s.handleConnectSession))
 
+	// APP 热更新：公开发布清单与文件下载（版本化文件名不可变，支持 Range 断点续传）
+	mux.HandleFunc("GET /api/v1/app/release/latest", s.handleLatestRelease)
+	mux.HandleFunc("GET /api/v1/app/release/files/{name}", s.handleReleaseFile)
+
 	mux.HandleFunc("GET /api/v1/agent/config", s.agentAuth(s.handleAgentConfig))
 	mux.HandleFunc("POST /api/v1/agent/heartbeat", s.agentAuth(s.handleAgentHeartbeat))
 	mux.HandleFunc("POST /api/v1/agent/library/sync", s.agentAuth(s.handleAgentSync))

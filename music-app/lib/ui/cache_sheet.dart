@@ -275,6 +275,8 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
           _buildLocationCard(stats, cache),
           const SizedBox(height: 12),
           _buildPowerampCard(stats),
+          const SizedBox(height: 12),
+          _buildBluetoothCard(),
           const SizedBox(height: 18),
           Row(
             children: [
@@ -511,6 +513,54 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
               ),
             ),
           ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBluetoothCard() {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.surfaceHigh,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.headphones_rounded,
+              size: 18, color: AppColors.accent),
+          const SizedBox(width: 8),
+          const Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '蓝牙耳机自动控制',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+                SizedBox(height: 3),
+                Text(
+                  '暂停时连上蓝牙耳机自动继续播放（渐入）；断开蓝牙耳机自动暂停（渐出）。'
+                  '若有其它播放器正在放歌则不会抢播。',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    height: 1.35,
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Switch(
+            value: widget.controller.bluetoothAutoPlay,
+            onChanged: (value) =>
+                widget.controller.setBluetoothAutoPlayEnabled(value),
+          ),
         ],
       ),
     );

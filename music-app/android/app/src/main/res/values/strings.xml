@@ -8,5 +8,6 @@
     <string name="widget_prev">上一首</string>
     <string name="widget_next">下一首</string>
     <string name="widget_toggle">播放或暂停</string>
+    <string name="widget_mode">切换播放模式</string>
     <string name="widget_open">打开本地曲库</string>
 </resources>

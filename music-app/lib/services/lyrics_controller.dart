@@ -52,18 +52,11 @@ class LyricsController extends ChangeNotifier {
   }
 
   void _prefetchUpcoming(Track current) {
-    final queue = player.queue;
-    final index = player.queueIndex;
-    if (queue.isEmpty || index < 0 || index >= queue.length) return;
-    final upcoming = <Track>[];
-    for (var i = index + 1;
-        i < queue.length && upcoming.length < _prefetchCount;
-        i++) {
-      final item = queue[i];
-      if (item.id.isNotEmpty && item.id != current.id) {
-        upcoming.add(item);
-      }
-    }
+    final upcoming = player
+        .upcomingTracks(limit: _prefetchCount + 1)
+        .where((item) => item.id.isNotEmpty && item.id != current.id)
+        .take(_prefetchCount)
+        .toList();
     if (upcoming.isNotEmpty) {
       unawaited(repository.prefetch(upcoming));
     }

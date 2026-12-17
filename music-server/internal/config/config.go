@@ -32,6 +32,7 @@ type Config struct {
 	TLSKey        string        `yaml:"tls_key"`
 	JWTSecret     string        `yaml:"jwt_secret"`
 	DBPath        string        `yaml:"db_path"`
+	AppReleaseDir string        `yaml:"app_release_dir"`
 	TokenTTLSec   int           `yaml:"token_ttl_sec"`
 	SessionTTLSec int           `yaml:"session_ttl_sec"`
 	Agents        []AgentConfig `yaml:"agents"`

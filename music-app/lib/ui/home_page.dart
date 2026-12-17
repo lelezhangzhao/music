@@ -14,6 +14,7 @@ import 'filter_sheet.dart';
 import 'player_bar.dart';
 import 'tag_editor_sheet.dart';
 import 'theme.dart';
+import 'update_sheet.dart';
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key, required this.controller});
@@ -30,6 +31,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Timer? _debounce;
   AudioCache? _watchedCache;
   bool _storagePromptShown = false;
+  bool _updateBannerShowing = false;
+  String _lastUpdateKey = '';
 
   List<Track> _tracks = <Track>[];
   TrackFilter _filter = TrackFilter();
@@ -52,6 +55,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     controller.addListener(_onExternalChange);
     controller.connection?.addListener(_onExternalChange);
     controller.player?.addListener(_onPlayerChange);
+    controller.update?.addListener(_onUpdateChange);
     WidgetsBinding.instance.addObserver(this);
     _bindAudioCache();
     _scrollCtrl.addListener(_onScroll);
@@ -72,6 +76,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     widget.controller.removeListener(_onExternalChange);
     widget.controller.connection?.removeListener(_onExternalChange);
     widget.controller.player?.removeListener(_onPlayerChange);
+    widget.controller.update?.removeListener(_onUpdateChange);
     WidgetsBinding.instance.removeObserver(this);
     _watchedCache?.removeListener(_onAudioCacheChange);
     _scrollCtrl.removeListener(_onScroll);
@@ -85,6 +90,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     // 从系统授权页返回后重新检测缓存目录（内部存储/Music/yue）。
     if (state == AppLifecycleState.resumed) {
       widget.controller.audioCache?.reloadLocation();
+      // 从「安装未知应用」授权页返回后，若已授权则自动继续热更新安装
+      unawaited(widget.controller.update?.handleAppResumed());
     }
   }
 
@@ -143,7 +150,52 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  void _onUpdateChange() {
+    final update = widget.controller.update;
+    if (update == null) return;
+    final key =
+        '${update.hasUpdate}:${update.stage}:${update.release?.versionCode}'
+        ':${update.current?.versionCode}';
+    if (key != _lastUpdateKey) {
+      _lastUpdateKey = key;
+      if (mounted) setState(() {});
+    }
+    final version = update.pendingBannerVersion;
+    if (version == null) return;
+    final release = update.release;
+    update.clearPendingBanner();
+    if (release == null || _updateBannerShowing) return;
+    _updateBannerShowing = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) {
+        _updateBannerShowing = false;
+        return;
+      }
+      ScaffoldMessenger.of(context)
+          .showSnackBar(
+            SnackBar(
+              content: Text(
+                '发现新版本 v${release.versionName}（${release.versionCode}）',
+              ),
+              duration: const Duration(seconds: 10),
+              action: SnackBarAction(
+                label: '查看更新',
+                onPressed: () {
+                  _updateBannerShowing = false;
+                  unawaited(_openUpdateSheet());
+                },
+              ),
+            ),
+          )
+          .closed
+          .whenComplete(() {
+        _updateBannerShowing = false;
+      });
+    });
+  }
+
   Future<void> _bootstrap() async {
+    unawaited(widget.controller.update?.autoCheck());
     final connection = widget.controller.connection;
     if (connection != null && !connection.isConnected) {
       unawaited(connection.connect());
@@ -372,6 +424,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     await showCacheSheet(context, controller: widget.controller);
   }
 
+  Future<void> _openUpdateSheet() async {
+    final update = widget.controller.update;
+    if (update == null) return;
+    await showUpdateSheet(context, controller: update);
+  }
+
   Future<void> _confirmLogout() async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -493,6 +551,33 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ),
           ),
           _ConnectionPill(connection: connection),
+          if (controller.update?.supported == true)
+            IconButton(
+              tooltip: '应用更新',
+              onPressed: _openUpdateSheet,
+              icon: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  const Icon(
+                    Icons.system_update_rounded,
+                    color: AppColors.textSecondary,
+                  ),
+                  if (controller.update?.hasUpdate == true)
+                    Positioned(
+                      right: -2,
+                      top: -2,
+                      child: Container(
+                        width: 9,
+                        height: 9,
+                        decoration: const BoxDecoration(
+                          color: AppColors.danger,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
           IconButton(
             tooltip: '缓存设置',
             onPressed: _openCacheSheet,

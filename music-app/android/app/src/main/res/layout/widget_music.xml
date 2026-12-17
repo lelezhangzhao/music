@@ -103,6 +103,21 @@
                 android:textSize="10sp" />
 
             <FrameLayout
+                android:id="@+id/widget_mode"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1">
+
+                <ImageView
+                    android:id="@+id/widget_mode_icon"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:layout_gravity="center"
+                    android:contentDescription="@string/widget_mode"
+                    android:src="@drawable/ic_widget_mode_sequential" />
+            </FrameLayout>
+
+            <FrameLayout
                 android:id="@+id/widget_prev"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
