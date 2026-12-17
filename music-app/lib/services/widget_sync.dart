@@ -26,6 +26,8 @@ class WidgetSync {
     _attachLyrics();
     _scheduleSync();
     unawaited(_consumePending());
+    // 告知原生 Dart handler 已就绪（与 consumePendingControl 同通道 FIFO）。
+    unawaited(_invoke('markDartReady'));
   }
 
   static const MethodChannel _channel =
@@ -132,9 +134,8 @@ class WidgetSync {
     final track = player?.current;
     final hasTrack = track != null;
     final position = player?.position ?? Duration.zero;
-    final lyricLine = hasTrack
-        ? (_controller.lyrics?.lineTextAt(position) ?? '')
-        : '';
+    final lyricLine =
+        hasTrack ? (_controller.lyrics?.lineTextAt(position) ?? '') : '';
     final schedule =
         hasTrack ? _scheduleAt(position) : const <Map<String, Object>>[];
     return <String, Object?>{
@@ -224,19 +225,29 @@ class WidgetSync {
 
   Future<void> _consumePending() async {
     if (!_supported) return;
-    try {
-      final control =
-          await _channel.invokeMethod<String>('consumePendingControl');
-      if (_disposed || control == null || control.isEmpty) return;
-      _applyControl(control);
-    } catch (_) {}
+    // 冷启动时 Dart 可能早于原生桥注册，短暂重试避免丢失小部件点击指令。
+    for (var attempt = 0; attempt < 5 && !_disposed; attempt++) {
+      try {
+        final control =
+            await _channel.invokeMethod<String>('consumePendingControl');
+        if (_disposed || control == null || control.isEmpty) return;
+        _applyControl(control);
+        _scheduleSync();
+        return;
+      } catch (_) {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+    }
   }
 
   Future<Object?> _handleMethodCall(MethodCall call) async {
     if (call.method == 'onWidgetControl') {
       final arg = call.arguments;
       final control = arg is String ? arg : '';
-      if (control.isNotEmpty) _applyControl(control);
+      if (control.isNotEmpty) {
+        _applyControl(control);
+        _scheduleSync();
+      }
     }
     return null;
   }

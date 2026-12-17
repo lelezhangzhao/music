@@ -47,6 +47,11 @@
             android:name=".StreamKeepAliveService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+        <!-- 小部件冷启动播放宿主服务：后台拉起 audio_service 共享引擎起播，不打开 App -->
+        <service
+            android:name=".WidgetPlaybackHostService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
         <!-- audio_service 媒体会话前台服务：通知栏/锁屏显示正在播放内容 -->
         <service
             android:name="com.ryanheise.audioservice.AudioService"

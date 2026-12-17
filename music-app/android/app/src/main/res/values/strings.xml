@@ -10,4 +10,7 @@
     <string name="widget_toggle">播放或暂停</string>
     <string name="widget_mode">切换播放模式</string>
     <string name="widget_open">打开本地曲库</string>
+    <string name="widget_playback_host_channel_name">小部件后台播放</string>
+    <string name="widget_playback_host_channel_desc">点击小部件后台起播时的静默保活通知</string>
+    <string name="widget_playback_host_text">正在后台准备播放</string>
 </resources>

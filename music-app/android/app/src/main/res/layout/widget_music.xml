@@ -132,24 +132,6 @@
             </FrameLayout>
 
             <FrameLayout
-                android:id="@+id/widget_play"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1">
-
-                <ImageView
-                    android:id="@+id/widget_play_icon"
-                    android:layout_width="28dp"
-                    android:layout_height="28dp"
-                    android:layout_gravity="center"
-                    android:background="@drawable/widget_play_bg"
-                    android:contentDescription="@string/widget_toggle"
-                    android:padding="6dp"
-                    android:scaleType="fitCenter"
-                    android:src="@drawable/ic_widget_play" />
-            </FrameLayout>
-
-            <FrameLayout
                 android:id="@+id/widget_next"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
@@ -178,4 +160,21 @@
             </FrameLayout>
         </LinearLayout>
     </LinearLayout>
+
+    <FrameLayout
+        android:id="@+id/widget_play"
+        android:layout_width="48dp"
+        android:layout_height="match_parent">
+
+        <ImageView
+            android:id="@+id/widget_play_icon"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_gravity="center"
+            android:background="@drawable/widget_play_bg"
+            android:contentDescription="@string/widget_toggle"
+            android:padding="7dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_widget_play" />
+    </FrameLayout>
 </LinearLayout>

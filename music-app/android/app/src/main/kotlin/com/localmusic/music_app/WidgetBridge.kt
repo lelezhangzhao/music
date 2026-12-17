@@ -1,5 +1,6 @@
 package com.localmusic.music_app
 
+import android.app.AlarmManager
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
@@ -15,31 +16,52 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.util.TypedValue
 import android.view.View
 import android.widget.RemoteViews
+import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 import kotlin.math.max
 
 /** Flutter 与桌面 4×1 小部件之间的桥：状态同步、事件转发与 RemoteViews 渲染。 */
 object WidgetBridge {
     const val CHANNEL = "com.localmusic.music_app/widget"
     const val ACTION_CONTROL = "com.localmusic.music_app.WIDGET_CONTROL"
+    const val ACTION_WATCHDOG = "com.localmusic.music_app.WIDGET_WATCHDOG"
     const val EXTRA_CONTROL = "widget_control"
     private const val PREFS_NAME = "music_widget_state"
+    // 独立租约文件：owner_token（进程级随机 UUID）+ 心跳（elapsedRealtime）
+    private const val LEASE_PREFS_NAME = "music_widget_lease"
+    private const val LEASE_KEY_TOKEN = "owner_token"
+    private const val LEASE_KEY_HEARTBEAT = "heartbeat_at"
+    private const val LEASE_TTL_MS = 15_000L
+    private const val WATCHDOG_INTERVAL_MS = 25_000L
+    private const val WATCHDOG_REQUEST_CODE = 200
     const val TAG = "MusicWidget"
     private const val TICK_FAST_MS = 1000L
     private const val TICK_SLOW_MS = 5000L
 
+    /** 进程级 token：同进程不变，进程重启即变，用于识别 prefs 中旧进程残留。 */
+    private val processToken: String = UUID.randomUUID().toString()
     private var appContext: Context? = null
     private var channel: MethodChannel? = null
+    private var attachedMessenger: BinaryMessenger? = null
+
+    @Volatile
+    private var dartReady = false
+
+    /** 已注册 EngineLifecycleListener 的 engine（按引用去重，destroy 时移除）。 */
+    private val trackedEngines = ArrayList<FlutterEngine>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var tickerDegraded = false
 
@@ -81,26 +103,41 @@ object WidgetBridge {
     fun attach(context: Context, messenger: BinaryMessenger, initialControl: String?) {
         appContext = context.applicationContext
         if (!initialControl.isNullOrEmpty()) pendingControl = initialControl
-        val methodChannel = MethodChannel(messenger, CHANNEL)
-        methodChannel.setMethodCallHandler { call, result ->
-            when (call.method) {
-                "updateState" -> {
-                    val args = call.arguments
-                    val ctx = appContext
-                    if (args is Map<*, *> && ctx != null) {
-                        mainHandler.post { applyState(ctx, args) }
-                    }
-                    result.success(null)
-                }
-                "consumePendingControl" -> {
-                    val control = pendingControl
-                    pendingControl = null
-                    result.success(control)
-                }
-                else -> result.notImplemented()
-            }
+        val sameMessenger = attachedMessenger === messenger
+        if (!sameMessenger) {
+            // 新引擎的新 messenger：Dart 侧尚未就绪，必须等 markDartReady
+            dartReady = false
+            attachedMessenger = messenger
         }
-        channel = methodChannel
+        if (!sameMessenger || channel == null) {
+            val methodChannel = MethodChannel(messenger, CHANNEL)
+            methodChannel.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "updateState" -> {
+                        // 收到 Dart 调用即证明 Dart 侧 handler 已注册
+                        dartReady = true
+                        val args = call.arguments
+                        val ctx = appContext
+                        if (args is Map<*, *> && ctx != null) {
+                            mainHandler.post { applyState(ctx, args) }
+                        }
+                        result.success(null)
+                    }
+                    "consumePendingControl" -> {
+                        dartReady = true
+                        val control = pendingControl
+                        pendingControl = null
+                        result.success(control)
+                    }
+                    "markDartReady" -> {
+                        dartReady = true
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+            channel = methodChannel
+        }
         tickerDegraded = false
         val ctx = context.applicationContext
         refreshAll(ctx)
@@ -111,6 +148,8 @@ object WidgetBridge {
         val ctx = appContext
         channel?.setMethodCallHandler(null)
         channel = null
+        dartReady = false
+        attachedMessenger = null
         tickerDegraded = false
         if (ctx != null) {
             try {
@@ -122,26 +161,96 @@ object WidgetBridge {
         }
     }
 
-    fun hasChannel(): Boolean = channel != null
+    /** 跟踪 FlutterEngine 生命周期：destroy 前清理通道/心跳并回写 playing=false。 */
+    fun trackEngine(engine: FlutterEngine) {
+        synchronized(trackedEngines) {
+            if (trackedEngines.any { it === engine }) return
+            trackedEngines.add(engine)
+        }
+        engine.addEngineLifecycleListener(object : FlutterEngine.EngineLifecycleListener {
+            override fun onPreEngineRestart() {}
 
-    /** 小部件按钮 → Flutter；引擎不在时落到待处理指令，由 MainActivity 冷启动后消费。 */
+            override fun onEngineWillDestroy() {
+                synchronized(trackedEngines) {
+                    trackedEngines.removeAll { it === engine }
+                }
+                onEngineDestroyed()
+            }
+        })
+    }
+
+    fun onEngineDestroyed() {
+        val ctx = appContext
+        channel?.setMethodCallHandler(null)
+        channel = null
+        dartReady = false
+        attachedMessenger = null
+        stopTicker()
+        if (ctx != null) {
+            cancelWatchdog(ctx)
+            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("playing", false)
+                .apply()
+            refreshAll(ctx)
+        }
+    }
+
+    fun hasChannel(): Boolean = channel != null && dartReady
+
+    /** 小部件按钮 → Flutter；引擎不在时交给后台宿主服务起播，失败才回退打开 App。 */
     fun dispatchControl(context: Context, control: String) {
         val ch = channel
-        Log.i(TAG, "dispatchControl control=$control live=${ch != null}")
-        if (ch != null) {
+        Log.i(TAG, "dispatchControl control=$control live=${ch != null && dartReady}")
+        if (ch != null && dartReady) {
             mainHandler.post {
+                if (channel !== ch || !dartReady) {
+                    coldStartControl(context, control)
+                    return@post
+                }
                 try {
-                    ch.invokeMethod("onWidgetControl", control)
+                    ch.invokeMethod("onWidgetControl", control, object : MethodChannel.Result {
+                        override fun success(result: Any?) {}
+
+                        override fun error(
+                            errorCode: String,
+                            errorMessage: String?,
+                            errorDetails: Any?,
+                        ) {
+                            Log.w(TAG, "flutter control error: $errorCode $errorMessage")
+                            dartReady = false
+                            coldStartControl(context, control)
+                        }
+
+                        override fun notImplemented() {
+                            Log.w(TAG, "flutter onWidgetControl notImplemented")
+                            dartReady = false
+                            coldStartControl(context, control)
+                        }
+                    })
                 } catch (e: Exception) {
                     Log.w(TAG, "invoke flutter control failed", e)
+                    dartReady = false
+                    coldStartControl(context, control)
                 }
             }
             return
         }
-        // 引擎不在：先把按钮切到 Activity PendingIntent，再尝试唤起 App。
-        // 若本次启动被系统 BAL 拦截，用户下一次点击也能直接走 Activity PendingIntent 成功拉起。
-        refreshAll(context)
-        launchApp(context, control)
+        coldStartControl(context, control)
+    }
+
+    /** 冷启动路径：先存 pendingControl 并刷新渲染，再交给宿主服务；失败回退打开 App。 */
+    private fun coldStartControl(context: Context, control: String) {
+        val ctx = context.applicationContext
+        pendingControl = control
+        refreshAll(ctx)
+        val started = try {
+            WidgetPlaybackHostService.start(ctx, control)
+        } catch (e: Exception) {
+            Log.w(TAG, "widget host service start failed", e)
+            false
+        }
+        if (!started) launchApp(ctx, control)
     }
 
     private fun launchApp(context: Context, control: String?) {
@@ -190,8 +299,10 @@ object WidgetBridge {
             .putLong("duration_ms", (args["duration_ms"] as? Number)?.toLong() ?: 0L)
             .putLong("synced_at_ms", SystemClock.elapsedRealtime())
             .apply()
+        touchLease(context)
         refreshAll(context)
         updateTicker(context)
+        if (hasTrack && playing) scheduleWatchdog(context) else cancelWatchdog(context)
     }
 
     private fun readState(context: Context): WidgetState {
@@ -214,8 +325,9 @@ object WidgetBridge {
     /** 在 Flutter 最后一次同步的基准上，用原生时钟推进播放位置与当前歌词句。 */
     private fun currentState(context: Context): WidgetState {
         val base = readState(context)
+        val playing = base.playing && base.hasTrack && leaseFresh(context)
         var position = base.positionMs
-        if (base.hasTrack && base.playing && base.syncedAtMs > 0L) {
+        if (playing && base.syncedAtMs > 0L) {
             val elapsed = (SystemClock.elapsedRealtime() - base.syncedAtMs).coerceAtLeast(0L)
             position += elapsed
             if (base.durationMs > 0L) position = position.coerceAtMost(base.durationMs)
@@ -225,8 +337,8 @@ object WidgetBridge {
         } else {
             base.lyric
         }
-        if (position == base.positionMs && lyric == base.lyric) return base
-        return base.copy(positionMs = position, lyric = lyric)
+        if (position == base.positionMs && lyric == base.lyric && playing == base.playing) return base
+        return base.copy(positionMs = position, lyric = lyric, playing = playing)
     }
 
     private fun lyricAt(schedule: List<LyricCue>, positionMs: Long): String? {
@@ -301,8 +413,11 @@ object WidgetBridge {
             val base = readState(context)
             if (!base.hasTrack || !base.playing) {
                 stopTicker()
+                cancelWatchdog(context)
                 return
             }
+            touchLease(context)
+            scheduleWatchdog(context)
             val state = currentState(context)
             if (base.durationMs > 0L && state.positionMs >= base.durationMs) {
                 // 播放到末尾：原生侧收起播放态，等待 Flutter 下次同步校正。
@@ -314,6 +429,7 @@ object WidgetBridge {
                     .apply()
                 refreshAll(context)
                 stopTicker()
+                cancelWatchdog(context)
                 return
             }
             if (state.lyric != base.lyric) {
@@ -334,6 +450,7 @@ object WidgetBridge {
     }
 
     fun refreshAll(context: Context) {
+        reconcile(context)
         val manager = AppWidgetManager.getInstance(context) ?: return
         val ids = manager.getAppWidgetIds(ComponentName(context, MusicWidgetProvider::class.java))
         if (ids == null || ids.isEmpty()) return
@@ -341,6 +458,100 @@ object WidgetBridge {
         for (id in ids) {
             val options = manager.getAppWidgetOptions(id)
             manager.updateAppWidget(id, buildViews(context, options, state))
+        }
+    }
+
+    /** 以当前进程身份写入/续期心跳（applyState 与 tick 调用）。 */
+    private fun touchLease(context: Context) {
+        context.getSharedPreferences(LEASE_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(LEASE_KEY_TOKEN, processToken)
+            .putLong(LEASE_KEY_HEARTBEAT, SystemClock.elapsedRealtime())
+            .apply()
+    }
+
+    /** 租约有效 = owner_token 是当前进程且心跳未超过 LEASE_TTL_MS。 */
+    private fun leaseFresh(context: Context): Boolean {
+        val lease = context.getSharedPreferences(LEASE_PREFS_NAME, Context.MODE_PRIVATE)
+        if (lease.getString(LEASE_KEY_TOKEN, null) != processToken) return false
+        val heartbeat = lease.getLong(LEASE_KEY_HEARTBEAT, 0L)
+        if (heartbeat <= 0L) return false
+        val now = SystemClock.elapsedRealtime()
+        return now >= heartbeat && now - heartbeat <= LEASE_TTL_MS
+    }
+
+    /** 仅 token 不匹配（旧进程残留）时安全写回 playing=false；同进程过期只影响渲染。 */
+    fun reconcile(context: Context) {
+        val ctx = context.applicationContext
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("playing", false)) return
+        val lease = ctx.getSharedPreferences(LEASE_PREFS_NAME, Context.MODE_PRIVATE)
+        if (lease.getString(LEASE_KEY_TOKEN, null) == processToken) return
+        prefs.edit().putBoolean("playing", false).apply()
+        stopTicker()
+        cancelWatchdog(ctx)
+    }
+
+    /** Watchdog 触发：旧进程残留则清 playing；本进程且心跳新鲜则续挂；最后刷新渲染。 */
+    fun onWatchdog(context: Context) {
+        val ctx = context.applicationContext
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean("playing", false)) {
+            val lease = ctx.getSharedPreferences(LEASE_PREFS_NAME, Context.MODE_PRIVATE)
+            val owner = lease.getString(LEASE_KEY_TOKEN, null)
+            if (owner != processToken) {
+                prefs.edit().putBoolean("playing", false).apply()
+                stopTicker()
+                cancelWatchdog(ctx)
+            } else if (leaseFresh(ctx)) {
+                scheduleWatchdog(ctx)
+            }
+            // 同进程但心跳过期：只刷新渲染（冻结画面），等 tick/applyState 续期恢复
+        }
+        refreshAll(ctx)
+    }
+
+    /** 小部件被移除（onDisabled/onDeleted）：停止 ticker 与 watchdog。 */
+    fun onWidgetsDisabled(context: Context) {
+        stopTicker()
+        cancelWatchdog(context)
+    }
+
+    private fun watchdogPendingIntent(context: Context): PendingIntent {
+        val intent = Intent(context, MusicWidgetProvider::class.java).apply {
+            action = ACTION_WATCHDOG
+        }
+        return PendingIntent.getBroadcast(
+            context,
+            WATCHDOG_REQUEST_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    /** 播放中挂单次 watchdog（setAndAllowWhileIdle，不需要精确闹钟权限）。 */
+    private fun scheduleWatchdog(context: Context) {
+        val alarm = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        try {
+            alarm.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + WATCHDOG_INTERVAL_MS,
+                watchdogPendingIntent(context),
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "schedule watchdog failed", e)
+        }
+    }
+
+    private fun cancelWatchdog(context: Context?) {
+        val ctx = context ?: return
+        val alarm = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        try {
+            val pendingIntent = watchdogPendingIntent(ctx)
+            alarm.cancel(pendingIntent)
+            pendingIntent.cancel()
+        } catch (e: Exception) {
+            Log.w(TAG, "cancel watchdog failed", e)
         }
     }
 
@@ -385,18 +596,32 @@ object WidgetBridge {
                 else -> R.drawable.ic_widget_mode_sequential
             },
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val playDp = playButtonSizeDp(options)
+            val paddingPx = dp(context, Math.round(playDp * 0.195f).toFloat())
+            views.setViewLayoutWidth(
+                R.id.widget_play_icon,
+                playDp.toFloat(),
+                TypedValue.COMPLEX_UNIT_DIP,
+            )
+            views.setViewLayoutHeight(
+                R.id.widget_play_icon,
+                playDp.toFloat(),
+                TypedValue.COMPLEX_UNIT_DIP,
+            )
+            views.setViewPadding(R.id.widget_play_icon, paddingPx, paddingPx, paddingPx, paddingPx)
+        }
 
         val openPending = openPendingIntent(context)
-        val live = hasChannel()
         views.setOnClickPendingIntent(R.id.widget_cover, openPending)
         views.setOnClickPendingIntent(R.id.widget_title, openPending)
         views.setOnClickPendingIntent(R.id.widget_artist, openPending)
         views.setOnClickPendingIntent(R.id.widget_list, openPending)
         if (state.hasTrack) {
-            views.setOnClickPendingIntent(R.id.widget_prev, controlPending(context, 101, "prev", live))
-            views.setOnClickPendingIntent(R.id.widget_play, controlPending(context, 102, "toggle", live))
-            views.setOnClickPendingIntent(R.id.widget_next, controlPending(context, 103, "next", live))
-            views.setOnClickPendingIntent(R.id.widget_mode, controlPending(context, 104, "mode", live))
+            views.setOnClickPendingIntent(R.id.widget_prev, controlPending(context, 101, "prev"))
+            views.setOnClickPendingIntent(R.id.widget_play, controlPending(context, 102, "toggle"))
+            views.setOnClickPendingIntent(R.id.widget_next, controlPending(context, 103, "next"))
+            views.setOnClickPendingIntent(R.id.widget_mode, controlPending(context, 104, "mode"))
         } else {
             views.setOnClickPendingIntent(R.id.widget_prev, openPending)
             views.setOnClickPendingIntent(R.id.widget_play, openPending)
@@ -422,35 +647,13 @@ object WidgetBridge {
         )
     }
 
-    private fun controlPending(
-        context: Context,
-        requestCode: Int,
-        control: String,
-        live: Boolean,
-    ): PendingIntent {
-        if (live) {
-            // Flutter 引擎存活：静默控制播放，不把 App 拉到前台
-            val intent = Intent(context, MusicWidgetProvider::class.java).apply {
-                action = ACTION_CONTROL
-                putExtra(EXTRA_CONTROL, control)
-            }
-            return PendingIntent.getBroadcast(
-                context,
-                requestCode,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-        }
-        // 引擎未运行：直接走 Activity PendingIntent 唤起 App（桌面点击不受后台启动限制）
-        val intent = Intent(context, MainActivity::class.java).apply {
-            action = Intent.ACTION_MAIN
-            addCategory(Intent.CATEGORY_LAUNCHER)
+    /** 控制按钮一律走广播（MusicWidgetProvider ACTION_CONTROL），live 还是冷启动交给 dispatchControl。 */
+    private fun controlPending(context: Context, requestCode: Int, control: String): PendingIntent {
+        val intent = Intent(context, MusicWidgetProvider::class.java).apply {
+            action = ACTION_CONTROL
             putExtra(EXTRA_CONTROL, control)
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
-        return PendingIntent.getActivity(
+        return PendingIntent.getBroadcast(
             context,
             requestCode,
             intent,
@@ -461,7 +664,17 @@ object WidgetBridge {
     private fun contentWidthDp(options: Bundle?): Int {
         val widgetWidthDp = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0) ?: 0
         val total = if (widgetWidthDp > 0) widgetWidthDp else 338
-        return (total - 88).coerceAtLeast(140)
+        // 左右 padding 20 + cover 58 + marginStart 10 + 右侧播放列 48 = 136
+        return (total - 136).coerceAtLeast(120)
+    }
+
+    /** 播放按钮直径（dp）：min/max 高度取大值，0 时默认 72dp；height 48..140 → D 30..44。 */
+    private fun playButtonSizeDp(options: Bundle?): Int {
+        val maxHeight = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0) ?: 0
+        val minHeight = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0) ?: 0
+        val rawHeight = max(maxHeight, minHeight)
+        val heightDp = if (rawHeight > 0) rawHeight.coerceIn(48, 140) else 72
+        return Math.round(heightDp * 0.5f).coerceIn(30, 44)
     }
 
     private fun dp(context: Context, value: Float): Int =

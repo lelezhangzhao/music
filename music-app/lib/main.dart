@@ -12,36 +12,26 @@ import 'ui/theme.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final mediaSession = await initMediaSession();
-  runApp(MusicApp(mediaSession: mediaSession));
+  // AppController / WidgetSync 的生命周期跟随 FlutterEngine 而非 Widget 树：
+  // 小部件冷启动会拉起无 UI 的 headless FlutterEngine，不经过 Widget.initState，
+  // 必须在 runApp 之前完成创建并启动 init()，才能消费小部件待处理指令。
+  final controller = AppController(mediaSession: mediaSession);
+  final widgetSync = WidgetSync(controller);
+  unawaited(controller.init());
+  runApp(MusicApp(controller: controller, widgetSync: widgetSync));
 }
 
-class MusicApp extends StatefulWidget {
-  const MusicApp({super.key, this.mediaSession});
+class MusicApp extends StatelessWidget {
+  const MusicApp({
+    super.key,
+    required this.controller,
+    required this.widgetSync,
+  });
 
-  final MediaSessionHandle? mediaSession;
+  final AppController controller;
 
-  @override
-  State<MusicApp> createState() => _MusicAppState();
-}
-
-class _MusicAppState extends State<MusicApp> {
-  late final AppController _controller;
-  late final WidgetSync _widgetSync;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = AppController(mediaSession: widget.mediaSession);
-    _widgetSync = WidgetSync(_controller);
-    unawaited(_controller.init());
-  }
-
-  @override
-  void dispose() {
-    _widgetSync.dispose();
-    _controller.dispose();
-    super.dispose();
-  }
+  /// 由 main() 持有，不随 Widget 树销毁而 dispose（UI 销毁不代表引擎退出）。
+  final WidgetSync widgetSync;
 
   @override
   Widget build(BuildContext context) {
@@ -50,17 +40,17 @@ class _MusicAppState extends State<MusicApp> {
       debugShowCheckedModeBanner: false,
       theme: buildAppTheme(),
       home: AnimatedBuilder(
-        animation: _controller,
+        animation: controller,
         builder: (context, _) {
-          if (_controller.initializing) {
+          if (controller.initializing) {
             return const _SplashScreen();
           }
-          if (!_controller.loggedIn) {
-            return LoginPage(controller: _controller);
+          if (!controller.loggedIn) {
+            return LoginPage(controller: controller);
           }
           return HomePage(
-            key: ValueKey<int>(_controller.sessionKey),
-            controller: _controller,
+            key: ValueKey<int>(controller.sessionKey),
+            controller: controller,
           );
         },
       ),
