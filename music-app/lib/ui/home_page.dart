@@ -512,6 +512,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _buildHeader(AppController controller, ConnectionManager connection) {
+    final update = controller.update;
+    final hasUpdate = update?.hasUpdate == true;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 6, 6),
       child: Row(
@@ -532,6 +534,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               children: [
                 const Text(
                   '本地曲库',
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 20,
                     fontWeight: FontWeight.w700,
@@ -551,41 +556,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ),
           ),
           _ConnectionPill(connection: connection),
-          if (controller.update?.supported == true)
-            IconButton(
-              tooltip: '应用更新',
-              onPressed: _openUpdateSheet,
-              icon: Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  const Icon(
-                    Icons.system_update_rounded,
-                    color: AppColors.textSecondary,
-                  ),
-                  if (controller.update?.hasUpdate == true)
-                    Positioned(
-                      right: -2,
-                      top: -2,
-                      child: Container(
-                        width: 9,
-                        height: 9,
-                        decoration: const BoxDecoration(
-                          color: AppColors.danger,
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          IconButton(
-            tooltip: '缓存设置',
-            onPressed: _openCacheSheet,
-            icon: const Icon(
-              Icons.sd_storage_rounded,
-              color: AppColors.textSecondary,
-            ),
-          ),
           IconButton(
             tooltip: '刷新曲库 / 重连',
             onPressed: _refresh,
@@ -594,13 +564,116 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               color: AppColors.textSecondary,
             ),
           ),
-          IconButton(
-            tooltip: '退出登录',
-            onPressed: _confirmLogout,
-            icon: const Icon(
-              Icons.logout_rounded,
-              color: AppColors.textSecondary,
+          PopupMenuButton<String>(
+            tooltip: '更多',
+            color: AppColors.surfaceHigh,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: const BorderSide(color: AppColors.border),
             ),
+            onSelected: (value) {
+              switch (value) {
+                case 'update':
+                  unawaited(_openUpdateSheet());
+                  break;
+                case 'cache':
+                  unawaited(_openCacheSheet());
+                  break;
+                case 'logout':
+                  unawaited(_confirmLogout());
+                  break;
+              }
+            },
+            icon: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                const Icon(
+                  Icons.more_vert_rounded,
+                  color: AppColors.textSecondary,
+                ),
+                if (hasUpdate)
+                  Positioned(
+                    right: -1,
+                    top: -1,
+                    child: Container(
+                      width: 8,
+                      height: 8,
+                      decoration: const BoxDecoration(
+                        color: AppColors.danger,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            itemBuilder: (context) => [
+              if (update?.supported == true)
+                PopupMenuItem<String>(
+                  value: 'update',
+                  height: 40,
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.system_update_rounded,
+                        size: 18,
+                        color: AppColors.textSecondary,
+                      ),
+                      const SizedBox(width: 10),
+                      Text(
+                        hasUpdate ? '应用更新（有新版本）' : '应用更新',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          color: hasUpdate
+                              ? AppColors.accent
+                              : AppColors.textPrimary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              const PopupMenuItem<String>(
+                value: 'cache',
+                height: 40,
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.sd_storage_rounded,
+                      size: 18,
+                      color: AppColors.textSecondary,
+                    ),
+                    SizedBox(width: 10),
+                    Text(
+                      '缓存设置',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const PopupMenuItem<String>(
+                value: 'logout',
+                height: 40,
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.logout_rounded,
+                      size: 18,
+                      color: AppColors.danger,
+                    ),
+                    SizedBox(width: 10),
+                    Text(
+                      '退出登录',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        color: AppColors.danger,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
         ],
       ),
