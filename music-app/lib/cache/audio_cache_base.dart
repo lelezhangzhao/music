@@ -134,6 +134,10 @@ abstract class AudioCache extends ChangeNotifier {
   /// 设置当前正在播放的曲目，淘汰时保护不被删除。
   void setNowPlaying(String? trackId);
 
+  /// 通知当前是否正在播放音频；后台缓存下载据此在播放中片间限速，
+  /// 避免整首下载抢占与播放共用的隧道带宽。
+  void setPlaybackActive(bool active) {}
+
   /// 修改最大缓存上限（字节），立即按新上限清理并持久化。
   Future<void> setLimitBytes(int bytes);
 

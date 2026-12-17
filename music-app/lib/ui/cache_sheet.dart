@@ -6,6 +6,14 @@ import 'theme.dart';
 
 const int _gb = 1024 * 1024 * 1024;
 
+String _formatPlaylistTime(int millisecondsSinceEpoch) {
+  final time =
+      DateTime.fromMillisecondsSinceEpoch(millisecondsSinceEpoch).toLocal();
+  String two(int v) => v.toString().padLeft(2, '0');
+  return '${time.year}-${two(time.month)}-${two(time.day)} '
+      '${two(time.hour)}:${two(time.minute)}';
+}
+
 Future<void> showCacheSheet(
   BuildContext context, {
   required AppController controller,
@@ -29,8 +37,10 @@ String formatCacheBytes(int bytes) {
     unit++;
   }
   if (unit == 0) return '${value.toStringAsFixed(0)} B';
-  final text = value >= 100 ? value.toStringAsFixed(0) : value.toStringAsFixed(1);
-  final trimmed = text.endsWith('.0') ? text.substring(0, text.length - 2) : text;
+  final text =
+      value >= 100 ? value.toStringAsFixed(0) : value.toStringAsFixed(1);
+  final trimmed =
+      text.endsWith('.0') ? text.substring(0, text.length - 2) : text;
   return '$trimmed ${units[unit]}';
 }
 
@@ -99,8 +109,8 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
       context: context,
       builder: (context) => AlertDialog(
         backgroundColor: AppColors.surface,
-        title: const Text('清空缓存',
-            style: TextStyle(color: AppColors.textPrimary)),
+        title:
+            const Text('清空缓存', style: TextStyle(color: AppColors.textPrimary)),
         content: const Text(
           '将删除所有已缓存的歌曲文件，下次播放会重新缓存。确定继续吗？',
           style: TextStyle(color: AppColors.textSecondary),
@@ -332,7 +342,8 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
             decoration: BoxDecoration(
               color: AppColors.accent.withValues(alpha: 0.08),
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: AppColors.accent.withValues(alpha: 0.25)),
+              border:
+                  Border.all(color: AppColors.accent.withValues(alpha: 0.25)),
             ),
             child: const Row(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -357,10 +368,12 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
           SizedBox(
             width: double.infinity,
             child: OutlinedButton.icon(
-              onPressed: stats.entryCount == 0 ? null : () => _confirmClear(cache),
+              onPressed:
+                  stats.entryCount == 0 ? null : () => _confirmClear(cache),
               style: OutlinedButton.styleFrom(
                 foregroundColor: AppColors.danger,
-                side: BorderSide(color: AppColors.danger.withValues(alpha: 0.5)),
+                side:
+                    BorderSide(color: AppColors.danger.withValues(alpha: 0.5)),
                 padding: const EdgeInsets.symmetric(vertical: 12),
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(12),
@@ -376,8 +389,7 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
   }
 
   Widget _buildPowerampCard(CacheStats stats) {
-    final canExport =
-        stats.supported && stats.external && !_exportingPlaylist;
+    final canExport = stats.supported && stats.external && !_exportingPlaylist;
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -510,6 +522,26 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
                 fontSize: 11.5,
                 height: 1.4,
                 color: _playlistError ? AppColors.danger : AppColors.success,
+              ),
+            ),
+          ] else if (widget.controller.powerampPlaylistError != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              '自动刷新失败：${widget.controller.powerampPlaylistError}',
+              style: const TextStyle(
+                fontSize: 11.5,
+                height: 1.4,
+                color: AppColors.danger,
+              ),
+            ),
+          ] else if (widget.controller.powerampPlaylistUpdatedAt != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              '最近更新：${_formatPlaylistTime(widget.controller.powerampPlaylistUpdatedAt!)}',
+              style: const TextStyle(
+                fontSize: 11.5,
+                height: 1.4,
+                color: AppColors.success,
               ),
             ),
           ],

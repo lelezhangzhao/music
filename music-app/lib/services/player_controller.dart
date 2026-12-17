@@ -8,16 +8,19 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../cache/audio_cache.dart';
 import '../models/models.dart';
 import '../stream/stream_proxy.dart';
+import 'audio_focus.dart';
 import 'bluetooth_autoplay.dart';
 import 'connection_manager.dart';
 import 'play_queue.dart';
 import 'playback_fader.dart';
 import 'playback_history.dart';
+import 'playback_snapshot.dart';
 import 'playback_volume.dart';
 
 /// 播放队列与播放器状态管理。播放器访问的是流代理地址：
 /// 原生端为 `http://127.0.0.1:{port}/stream/{id}`，Web 端为 `/stream/{id}`。
-class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget {
+class PlayerController extends ChangeNotifier
+    implements BluetoothPlaybackTarget {
   PlayerController({
     required this.connection,
     required this.proxy,
@@ -39,9 +42,27 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     );
     _fader.reset(_volumeState.gain);
     _restoreSnapshot();
+    _focus = createAudioFocusCoordinator();
+    // 音频焦点/耳机拔出由 audio_session 统一管理，播放器原生侧不再自行申请焦点。
+    // 位置回调降频到 4Hz，避免默认逐帧跨平台调用造成无效耗电。
+    _player.positionUpdater = TimerPositionUpdater(
+      getPosition: _player.getCurrentPosition,
+      interval: const Duration(milliseconds: 250),
+    );
+    unawaited(_focus.attach(
+      onInterruption: _handleFocusInterruption,
+      onBecomingNoisy: _handleBecomingNoisy,
+    ));
     _posSub = _player.onPositionChanged.listen((p) {
       if (_disposed) return;
       position = p;
+      _lastPositionChangeAtMs = DateTime.now().millisecondsSinceEpoch;
+      if (_stallRecoverCount > 0 &&
+          playing &&
+          (p.inMilliseconds - _recoveryStartPositionMs).abs() >=
+              _recoveryProgressResetMs) {
+        _stallRecoverCount = 0;
+      }
       // 播放中按固定步进落盘进度，避免进程被系统/安装更新直接杀掉时
       // 只能恢复到上次暂停或起播时的位置。
       if (playing &&
@@ -66,6 +87,7 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
       if (_disposed) return;
       final wasPlaying = playing;
       playing = state == PlayerState.playing;
+      cache?.setPlaybackActive(playing);
       if (playing) {
         error = null;
       }
@@ -74,13 +96,43 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
       }
       notifyListeners();
     });
+    // 监听原生播放器事件错误（如 MEDIA_ERROR_IO），结合停滞看门狗做断链自愈。
+    _eventSub = _player.eventStream.listen(
+      (event) {
+        if (_disposed) return;
+        if (event.eventType != AudioEventType.log) return;
+        final message = event.logMessage ?? '';
+        if (_isPlaybackErrorLog(message)) {
+          _handleNativePlaybackError(message);
+        }
+      },
+      onError: (Object e) {
+        if (_disposed) return;
+        _handleNativePlaybackError(e.toString());
+      },
+    );
+    _stallTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      _checkStall();
+    });
   }
 
-  static const int _maxPersistedQueue = 300;
+  static const int _maxPersistedQueue = maxPersistedQueueTracks;
   static const Duration _persistDelay = Duration(milliseconds: 500);
   static const int _positionPersistStepMs = 5000;
+  static const Duration _tunnelTimeout = Duration(seconds: 15);
+  static const Duration _playTimeout = Duration(seconds: 20);
+  static const int _stallThresholdMs = 12000;
+  static const int _maxStallRecoveries = 2;
+  static const int _recoveryProgressResetMs = 2000;
   static const String _volumePrefsKey = 'player_volume_percent';
   static const String _lastAudiblePrefsKey = 'player_volume_last_audible';
+  static final AudioContext _playerAudioContext = AudioContext(
+    android: const AudioContextAndroid(
+      audioFocus: AndroidAudioFocus.none,
+      contentType: AndroidContentType.music,
+      usageType: AndroidUsageType.media,
+    ),
+  );
 
   final ConnectionManager connection;
   final StreamProxy proxy;
@@ -94,11 +146,14 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
 
   final AudioPlayer _player = AudioPlayer();
   late final PlaybackFader _fader;
+  late final AudioFocusCoordinator _focus;
+  Future<void>? _audioContextFuture;
 
   StreamSubscription<Duration>? _posSub;
   StreamSubscription<Duration>? _durSub;
   StreamSubscription<void>? _completeSub;
   StreamSubscription<PlayerState>? _stateSub;
+  StreamSubscription<AudioEvent>? _eventSub;
 
   Track? current;
   Duration position = Duration.zero;
@@ -113,11 +168,29 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
   bool _pausing = false;
   int _playSequence = 0;
   Timer? _persistTimer;
+  Timer? _stallTimer;
   int _lastPersistedPositionMs = 0;
+  int _lastPositionChangeAtMs = 0;
+  int _recoveryStartPositionMs = 0;
+  int _stallRecoverCount = 0;
+  bool _recoveringStall = false;
+  bool _interruptedForResume = false;
+  bool _focusDucked = false;
+  String? _lastStartedTrackId;
 
   List<Track> get queue => _queue.tracks;
   int get queueIndex => _queue.currentIndex;
   PlaybackMode get mode => _queue.mode;
+
+  /// 当前模式下的实际播放顺序（曲目下标队列；随机模式为洗牌顺序）。
+  List<int> get playbackOrder => _queue.order;
+
+  /// 当前曲目在 [playbackOrder] 中的位置；空队列返回 -1。
+  int get playbackOrderIndex {
+    if (_queue.isEmpty) return -1;
+    if (_queue.mode == PlaybackMode.shuffle) return _queue.cursor;
+    return _queue.currentIndex;
+  }
 
   double get progress {
     if (duration.inMilliseconds <= 0) return 0;
@@ -171,8 +244,7 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     await resumeWithFade();
   }
 
-  bool get _playerHasSource =>
-      _sourceReady && current != null && error == null;
+  bool get _playerHasSource => _sourceReady && current != null && error == null;
 
   /// 渐入恢复播放（暂停中点击播放、蓝牙耳机连接自动播放均走这里）。
   @override
@@ -185,7 +257,12 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     }
     final seq = _playSequence;
     ended = false;
+    _interruptedForResume = false;
     try {
+      await _ensureAudioContext();
+      if (_disposed || seq != _playSequence) return;
+      await _focus.setActive(true);
+      if (_disposed || seq != _playSequence) return;
       _fader.reset(0);
       await _player.setVolume(0);
       if (_disposed || seq != _playSequence) return;
@@ -203,10 +280,14 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
 
   /// 渐出后暂停（用户点暂停、蓝牙耳机断开自动暂停均走这里）。
   @override
-  Future<void> pauseWithFade() async {
+  Future<void> pauseWithFade({bool releaseAudioFocus = true}) async {
     if (_disposed || !playing || _pausing) return;
     _pausing = true;
     final seq = _playSequence;
+    if (releaseAudioFocus) {
+      _interruptedForResume = false;
+      _focusDucked = false;
+    }
     try {
       await _fader.fadeOut();
       if (_disposed || seq != _playSequence) return;
@@ -215,10 +296,13 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
       await _player.pause();
       if (_disposed || seq != _playSequence) return;
       playing = false;
+      cache?.setPlaybackActive(false);
+      if (releaseAudioFocus) unawaited(_focus.setActive(false));
       _schedulePersist();
       notifyListeners();
     } catch (e) {
       if (_disposed || seq != _playSequence) return;
+      if (releaseAudioFocus) unawaited(_focus.setActive(false));
       error = '暂停失败：$e';
       notifyListeners();
     } finally {
@@ -257,10 +341,19 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     if (duration > Duration.zero && clamped > duration) clamped = duration;
     position = clamped;
     notifyListeners();
+    if (!_sourceReady) {
+      // 恢复快照后音源尚未加载：只记录位置，下次起播会从该位置开始，
+      // 直接对尚未准备的播放器 seek 会失败并覆盖错误提示。
+      _persistSnapshotNow();
+      return;
+    }
+    final seq = _playSequence;
     try {
       await _player.seek(clamped);
+      if (_disposed || seq != _playSequence) return;
       _persistSnapshotNow();
     } catch (e) {
+      if (_disposed || seq != _playSequence) return;
       error = '跳转失败：$e';
       notifyListeners();
     }
@@ -311,6 +404,10 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     if (nextIndex == null) {
       ended = true;
       playing = false;
+      cache?.setPlaybackActive(false);
+      _interruptedForResume = false;
+      _focusDucked = false;
+      unawaited(_focus.setActive(false));
       _schedulePersist();
       notifyListeners();
       return;
@@ -323,14 +420,21 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     final track = _queue.current;
     if (track == null) return;
     final seq = ++_playSequence;
+    if (startAt == Duration.zero || track.id != _lastStartedTrackId) {
+      _stallRecoverCount = 0;
+    }
+    _lastStartedTrackId = track.id;
     current = track;
     _sourceReady = false;
     ended = false;
     _pausing = false;
+    _interruptedForResume = false;
+    _focusDucked = false;
     cache?.setNowPlaying(track.id);
     error = null;
     loading = true;
     position = startAt < Duration.zero ? Duration.zero : startAt;
+    _lastPositionChangeAtMs = DateTime.now().millisecondsSinceEpoch;
     duration = track.duration > 0
         ? Duration(milliseconds: (track.duration * 1000).round())
         : Duration.zero;
@@ -339,26 +443,36 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     notifyListeners();
 
     try {
-      await proxyReady.timeout(const Duration(seconds: 15));
+      await proxyReady.timeout(_tunnelTimeout);
       if (_disposed || seq != _playSequence) return;
 
-      final tunnel = await connection.ensureTunnel();
+      final tunnel = await connection.ensureTunnel().timeout(_tunnelTimeout);
       if (_disposed || seq != _playSequence) return;
       if (tunnel == null) {
         throw Exception(connection.error ?? '本地代理未连接');
       }
 
+      await _ensureAudioContext();
+      if (_disposed || seq != _playSequence) return;
+      await _focus.setActive(true);
+      if (_disposed || seq != _playSequence) return;
+
       final url = proxy.streamUrl(track.id);
       await _player.stop();
       if (_disposed || seq != _playSequence) return;
-      await _player.play(
-        UrlSource(url),
-        volume: 0,
-        position: startAt > Duration.zero ? startAt : null,
-      );
+      await _player
+          .play(
+            UrlSource(url),
+            volume: 0,
+            position: startAt > Duration.zero ? startAt : null,
+          )
+          .timeout(_playTimeout);
       if (_disposed || seq != _playSequence) return;
       _sourceReady = true;
       loading = false;
+      _lastPositionChangeAtMs = DateTime.now().millisecondsSinceEpoch;
+      _recoveryStartPositionMs = position.inMilliseconds;
+      cache?.setPlaybackActive(true);
       notifyListeners();
       unawaited(_fader.fadeIn(target: volume));
       // 记录播放次数/时间，并在后台把这首歌缓存到本机（下次直接本地播放）
@@ -366,8 +480,12 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
       history?.record(track);
     } catch (e) {
       if (_disposed || seq != _playSequence) return;
+      // 超时后底层可能仍在准备并迟到起播，主动停止一次避免“幽灵播放”。
+      unawaited(_player.stop().catchError((Object _) {}));
+      unawaited(_focus.setActive(false));
       loading = false;
       playing = false;
+      cache?.setPlaybackActive(false);
       _sourceReady = false;
       _fader.reset(0);
       error = '播放失败：${_describeError(e)}';
@@ -395,7 +513,8 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
         }
       }
       if (tracks.isEmpty) return;
-      final modeRaw = prefs.getString('playback_mode') ?? map['mode']?.toString();
+      final modeRaw =
+          prefs.getString('playback_mode') ?? map['mode']?.toString();
       final mode = parsePlaybackMode(modeRaw);
       final orderRaw = map['order'];
       List<int>? order;
@@ -418,6 +537,7 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
           : Duration.zero;
       _sourceReady = false;
       ended = false;
+      _lastPositionChangeAtMs = DateTime.now().millisecondsSinceEpoch;
       _fader.reset(0);
     } catch (_) {
       // 忽略损坏的播放快照
@@ -441,44 +561,167 @@ class PlayerController extends ChangeNotifier implements BluetoothPlaybackTarget
     final key = _snapshotKey;
     if (prefs == null || key == null) return;
     try {
-      if (_queue.isEmpty ||
-          current == null ||
-          _queue.length > _maxPersistedQueue) {
+      if (_queue.isEmpty || current == null) {
         unawaited(prefs.remove(key));
         return;
       }
-      final data = <String, dynamic>{
-        'tracks': _queue.tracks.map((t) => t.toJson()).toList(),
-        'currentIndex': _queue.currentIndex,
-        'mode': _queue.mode.name,
-        'order': _queue.order,
-        'cursor': _queue.cursor,
-        'position_ms': position.inMilliseconds,
-      };
+      // 队列过大时只持久化当前曲目附近的窗口，避免整库快照被直接丢弃。
+      final data = buildPlaybackSnapshot(
+        tracks: _queue.tracks,
+        currentIndex: _queue.currentIndex,
+        mode: _queue.mode,
+        order: _queue.order,
+        cursor: _queue.cursor,
+        position: position,
+        maxTracks: _maxPersistedQueue,
+      );
       unawaited(prefs.setString(key, jsonEncode(data)));
     } catch (_) {
       // 持久化失败不影响播放
     }
   }
 
+  Future<void> _ensureAudioContext() {
+    return _audioContextFuture ??=
+        _player.setAudioContext(_playerAudioContext).catchError((Object _) {});
+  }
+
+  bool _isPlaybackErrorLog(String message) =>
+      message.contains('AndroidAudioError') || message.contains('MEDIA_ERROR');
+
+  void _handleNativePlaybackError(String message) {
+    if (_disposed || !playing || !_sourceReady || loading || _pausing) return;
+    if (error != null) return;
+    debugPrint('player error event: $message');
+    _recoverFromStall();
+  }
+
+  void _checkStall() {
+    if (_disposed ||
+        !playing ||
+        !_sourceReady ||
+        loading ||
+        _pausing ||
+        error != null ||
+        _recoveringStall) {
+      return;
+    }
+    if (duration <= Duration.zero ||
+        position + const Duration(seconds: 2) >= duration) {
+      return;
+    }
+    final last = _lastPositionChangeAtMs;
+    if (last <= 0) return;
+    final idleMs = DateTime.now().millisecondsSinceEpoch - last;
+    if (idleMs < _stallThresholdMs) return;
+    _recoverFromStall();
+  }
+
+  void _recoverFromStall() {
+    if (_disposed || _recoveringStall) return;
+    if (current == null) return;
+    if (_stallRecoverCount >= _maxStallRecoveries) {
+      _sourceReady = false;
+      playing = false;
+      cache?.setPlaybackActive(false);
+      error = '播放中断，请点击重试';
+      notifyListeners();
+      return;
+    }
+    _stallRecoverCount++;
+    _recoveringStall = true;
+    _recoveryStartPositionMs = position.inMilliseconds;
+    _lastPositionChangeAtMs = DateTime.now().millisecondsSinceEpoch;
+    unawaited(_startCurrent(startAt: position).whenComplete(() {
+      _recoveringStall = false;
+    }));
+  }
+
+  void _handleFocusInterruption(bool begin, AudioFocusInterruptionType type) {
+    if (_disposed) return;
+    if (begin) {
+      switch (type) {
+        case AudioFocusInterruptionType.duck:
+          if (!playing) return;
+          _focusDucked = true;
+          _applyFocusDuck();
+          return;
+        case AudioFocusInterruptionType.pause:
+          if (!playing || _pausing) return;
+          _interruptedForResume = true;
+          unawaited(pauseWithFade(releaseAudioFocus: false));
+          return;
+        case AudioFocusInterruptionType.unknown:
+          _interruptedForResume = false;
+          if (playing && !_pausing) {
+            unawaited(pauseWithFade());
+          }
+          return;
+      }
+    }
+    if (_focusDucked) {
+      _focusDucked = false;
+      _restoreFocusDuck();
+    }
+    if (_interruptedForResume &&
+        current != null &&
+        !playing &&
+        !loading &&
+        error == null) {
+      _interruptedForResume = false;
+      unawaited(_resumeAfterInterruption());
+    }
+  }
+
+  Future<void> _resumeAfterInterruption() async {
+    // 若暂停渐出尚未结束，稍等后再恢复播放。
+    for (var i = 0; i < 10 && _pausing && !_disposed; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    if (_disposed || playing || loading || error != null) return;
+    await resumeWithFade();
+  }
+
+  void _handleBecomingNoisy() {
+    if (_disposed) return;
+    _interruptedForResume = false;
+    if (playing && !_pausing) {
+      unawaited(pauseWithFade());
+    }
+  }
+
+  void _applyFocusDuck() {
+    if (!_focusDucked) return;
+    _fader.setImmediate(volume * 0.3);
+  }
+
+  void _restoreFocusDuck() {
+    _fader.setImmediate(volume);
+  }
+
   String _describeError(Object e) {
     final text = e.toString().replaceFirst('Exception: ', '');
     if (text.contains('Service Worker')) return text;
-    if (e is TimeoutException) return '等待流代理就绪超时';
+    if (e is TimeoutException) return '等待网络或加载音频超时';
     return text;
   }
 
   @override
   void dispose() {
     _disposed = true;
+    cache?.setPlaybackActive(false);
     _playSequence++;
     _fader.cancel();
     _persistTimer?.cancel();
+    _stallTimer?.cancel();
+    _stallTimer = null;
     _persistSnapshotNow();
     _posSub?.cancel();
     _durSub?.cancel();
     _completeSub?.cancel();
     _stateSub?.cancel();
+    _eventSub?.cancel();
+    unawaited(_focus.dispose());
     _player.dispose();
     super.dispose();
   }

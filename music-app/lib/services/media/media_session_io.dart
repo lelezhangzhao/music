@@ -20,7 +20,8 @@ Future<MediaSessionHandle?> initMediaSession() async {
         androidNotificationChannelName: '音乐播放',
         androidNotificationChannelDescription: '通知栏与锁屏显示正在播放的歌曲并支持播放控制',
         androidNotificationIcon: 'drawable/ic_stat_music',
-        androidStopForegroundOnPause: false,
+        // 暂停后释放前台状态与唤醒锁降低耗电（Poweramp 场景由独立保活服务维持）。
+        androidStopForegroundOnPause: true,
         fastForwardInterval: Duration(seconds: 10),
         rewindInterval: Duration(seconds: 10),
       ),

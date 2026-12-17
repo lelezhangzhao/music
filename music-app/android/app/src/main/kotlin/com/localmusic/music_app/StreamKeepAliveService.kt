@@ -21,9 +21,19 @@ class StreamKeepAliveService : Service() {
         try {
             startForeground(NOTIFICATION_ID, buildNotification())
         } catch (_: Exception) {
-            stopSelf()
+            // 无法进入前台时不主动停止，交给系统按 START_STICKY 稍后重建。
         }
-        return START_NOT_STICKY
+        // 被系统回收后自动重建，保证 Poweramp 播放期间流代理持续在线。
+        return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // 划掉最近任务卡片后仍保持前台保活，若通知被清理则重新置为前台。
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification())
+        } catch (_: Exception) {
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {

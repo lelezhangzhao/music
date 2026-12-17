@@ -53,8 +53,19 @@ class AppController extends ChangeNotifier {
   Future<void>? _proxyReady;
   Future<PowerampPlaylistResult>? _powerampExport;
   BluetoothPlaybackCoordinator? _bluetoothCoordinator;
+  int _powerampEpoch = 0;
+  DateTime? _lastPowerampRefreshAttempt;
+
+  /// 自动/手动刷新播放列表距今的节流窗口。
+  static const Duration _powerampRefreshInterval = Duration(minutes: 5);
 
   bool get exportingPowerampPlaylist => _powerampExport != null;
+
+  /// 最近一次导出/刷新播放列表的错误信息（成功后为 null）。
+  String? powerampPlaylistError;
+
+  /// 最近一次成功导出/刷新播放列表的时间（毫秒时间戳）。
+  int? powerampPlaylistUpdatedAt;
 
   /// 是否启用「后台保活」前台服务（Poweramp 播放时需要，默认导出播放列表后开启）。
   bool powerampKeepAlive = false;
@@ -254,13 +265,32 @@ class AppController extends ChangeNotifier {
   Future<PowerampPlaylistResult> exportPowerampPlaylist() {
     final running = _powerampExport;
     if (running != null) return running;
-    final future = _exportPowerampPlaylistInternal().whenComplete(() {
-      _powerampExport = null;
-      _notify();
-    });
+    final future = _runPowerampExport();
     _powerampExport = future;
     _notify();
     return future;
+  }
+
+  Future<PowerampPlaylistResult> _runPowerampExport() async {
+    final epoch = _powerampEpoch;
+    try {
+      final result = await _exportPowerampPlaylistInternal();
+      if (epoch == _powerampEpoch) {
+        powerampPlaylistError = null;
+        powerampPlaylistUpdatedAt = DateTime.now().millisecondsSinceEpoch;
+      }
+      return result;
+    } catch (e) {
+      if (epoch == _powerampEpoch) {
+        powerampPlaylistError = e.toString();
+      }
+      rethrow;
+    } finally {
+      if (epoch == _powerampEpoch) {
+        _powerampExport = null;
+      }
+      _notify();
+    }
   }
 
   Future<PowerampPlaylistResult> _exportPowerampPlaylistInternal() async {
@@ -313,12 +343,25 @@ class AppController extends ChangeNotifier {
   }
 
   /// 曾导出过播放列表时，按当前流代理端口与曲库自动刷新（静默）。
-  Future<void> refreshPowerampPlaylistIfEnabled() async {
+  /// 成功后 5 分钟内不重复刷新；失败不占用节流窗口，下次回到前台重试，
+  /// 错误信息记录在 [powerampPlaylistError] 供设置面板展示。
+  Future<void> refreshPowerampPlaylistIfEnabled({bool force = false}) async {
     if (!await isPowerampPlaylistEnabled()) return;
+    final now = DateTime.now();
+    final last = _lastPowerampRefreshAttempt;
+    if (!force &&
+        last != null &&
+        now.difference(last) < _powerampRefreshInterval) {
+      return;
+    }
+    _lastPowerampRefreshAttempt = now;
     try {
       await exportPowerampPlaylist();
     } catch (_) {
-      // 静默失败，下次启动或手动导出时重试
+      // 失败不占用节流窗口，下次回到前台或启动时重试。
+      if (_lastPowerampRefreshAttempt == now) {
+        _lastPowerampRefreshAttempt = null;
+      }
     }
   }
 
@@ -341,7 +384,8 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  String _favoritesKey(String baseUrl, String user) => 'favorites::$baseUrl::$user';
+  String _favoritesKey(String baseUrl, String user) =>
+      'favorites::$baseUrl::$user';
 
   String _filterKey() =>
       'filter::${api?.baseUrl ?? serverUrl ?? ''}::${username ?? ''}';
@@ -382,6 +426,11 @@ class AppController extends ChangeNotifier {
   }
 
   void _disposeSession() {
+    _powerampEpoch++;
+    _powerampExport = null;
+    powerampPlaylistError = null;
+    powerampPlaylistUpdatedAt = null;
+    _lastPowerampRefreshAttempt = null;
     mediaSession?.detach();
 
     final oldBluetooth = _bluetoothCoordinator;

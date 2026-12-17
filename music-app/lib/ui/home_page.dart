@@ -114,6 +114,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     // 从系统授权页返回后重新检测缓存目录（内部存储/Music/yue）。
     if (state == AppLifecycleState.resumed) {
       widget.controller.audioCache?.reloadLocation();
+      // 回到前台时静默刷新 Poweramp 播放列表（5 分钟内节流，失败可见）
+      unawaited(widget.controller.refreshPowerampPlaylistIfEnabled());
       // 从「安装未知应用」授权页返回后，若已授权则自动继续热更新安装
       unawaited(widget.controller.update?.handleAppResumed());
     }
@@ -276,7 +278,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _loadingMore = false;
         _listError = null;
       });
-      WidgetsBinding.instance.addPostFrameCallback((_) => _syncScrollTopButton());
+      WidgetsBinding.instance
+          .addPostFrameCallback((_) => _syncScrollTopButton());
       return;
     }
     final seq = ++_requestSeq;
@@ -582,8 +585,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       context: context,
       builder: (context) => AlertDialog(
         backgroundColor: AppColors.surface,
-        title: const Text('退出登录',
-            style: TextStyle(color: AppColors.textPrimary)),
+        title:
+            const Text('退出登录', style: TextStyle(color: AppColors.textPrimary)),
         content: const Text(
           '退出后将断开与本地代理的 P2P 连接，确定继续吗？',
           style: TextStyle(color: AppColors.textSecondary),
@@ -1296,9 +1299,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ),
           const Spacer(),
           FilledButton.icon(
-            onPressed: _selectedIds.isEmpty
-                ? null
-                : () => _editTags(_selectedTracks),
+            onPressed:
+                _selectedIds.isEmpty ? null : () => _editTags(_selectedTracks),
             icon: const Icon(Icons.sell_outlined, size: 16),
             label: const Text('打标签'),
             style: FilledButton.styleFrom(
@@ -1394,7 +1396,8 @@ class _ConnectionPill extends StatelessWidget {
                 Container(
                   width: 8,
                   height: 8,
-                  decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+                  decoration:
+                      BoxDecoration(color: color, shape: BoxShape.circle),
                 ),
               const SizedBox(width: 6),
               Text(
@@ -1426,16 +1429,22 @@ class _Pill extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 12),
       alignment: Alignment.center,
       decoration: BoxDecoration(
-        color: active ? AppColors.accent.withValues(alpha: 0.22) : AppColors.surfaceHigh,
+        color: active
+            ? AppColors.accent.withValues(alpha: 0.22)
+            : AppColors.surfaceHigh,
         borderRadius: BorderRadius.circular(999),
         border: Border.all(
-          color: active ? AppColors.accent.withValues(alpha: 0.8) : AppColors.border,
+          color: active
+              ? AppColors.accent.withValues(alpha: 0.8)
+              : AppColors.border,
         ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 14, color: active ? AppColors.accent : AppColors.textSecondary),
+          Icon(icon,
+              size: 14,
+              color: active ? AppColors.accent : AppColors.textSecondary),
           const SizedBox(width: 5),
           Text(
             label,
@@ -1514,7 +1523,8 @@ class _SelectedChip extends StatelessWidget {
             onTap: onDeleted,
             child: const Padding(
               padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-              child: Icon(Icons.close_rounded, size: 14, color: AppColors.accent),
+              child:
+                  Icon(Icons.close_rounded, size: 14, color: AppColors.accent),
             ),
           ),
         ],
@@ -1558,9 +1568,7 @@ class _TrackTile extends StatelessWidget {
       if (track.category.isNotEmpty) track.category,
       if (track.lang.isNotEmpty) track.lang,
       ...track.userTags.map((e) => '#$e'),
-      ...track.tags
-          .where((e) => !track.userTags.contains(e))
-          .map((e) => '#$e'),
+      ...track.tags.where((e) => !track.userTags.contains(e)).map((e) => '#$e'),
     }.toList();
     final meta = [
       track.displayArtist,
@@ -1707,8 +1715,9 @@ class _TrackTile extends StatelessWidget {
                           ? Icons.favorite_rounded
                           : Icons.favorite_border_rounded,
                       size: 19,
-                      color:
-                          isFavorite ? AppColors.danger : AppColors.textSecondary,
+                      color: isFavorite
+                          ? AppColors.danger
+                          : AppColors.textSecondary,
                     ),
                   ),
                   PopupMenuButton<String>(
@@ -1857,4 +1866,3 @@ class _FormatBadge extends StatelessWidget {
     );
   }
 }
-

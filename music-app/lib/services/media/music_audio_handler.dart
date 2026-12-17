@@ -13,7 +13,9 @@ import 'media_session_base.dart';
 ///
 /// 状态推送做了去重：只在曲目/播放态/时长/模式等结构性变化或 seek 跳变时更新
 /// PlaybackState，日常进度由系统按 updatePosition + speed 自行外推，避免逐帧刷通知。
-class MusicAudioHandler extends BaseAudioHandler implements MediaSessionHandle {
+class MusicAudioHandler extends BaseAudioHandler
+    with SeekHandler
+    implements MediaSessionHandle {
   MusicAudioHandler({this.artUri});
 
   static const MethodChannel _permissionChannel =
@@ -26,6 +28,8 @@ class MusicAudioHandler extends BaseAudioHandler implements MediaSessionHandle {
   PlayerController? _player;
   String _lastSignature = '';
   String _lastItemKey = '';
+  String _lastQueueKey = '';
+  List<String> _windowTrackIds = const [];
   bool _lastPushedPlaying = false;
   int _lastPositionMs = 0;
   int _lastPushAtMs = 0;
@@ -37,6 +41,8 @@ class MusicAudioHandler extends BaseAudioHandler implements MediaSessionHandle {
     _player = player;
     _lastSignature = '';
     _lastItemKey = '';
+    _lastQueueKey = '';
+    _windowTrackIds = const [];
     _lastPushedPlaying = false;
     player.addListener(_onPlayerChanged);
     _publish(force: true);
@@ -78,6 +84,18 @@ class MusicAudioHandler extends BaseAudioHandler implements MediaSessionHandle {
     _lastPositionMs = positionMs;
     _lastPushAtMs = now;
 
+    final window = track == null
+        ? const _QueueWindow(<MediaItem>[], 0)
+        : _buildQueueWindow(player, duration);
+    final queueKey =
+        '${window.index}|${window.items.map((item) => item.id).join(',')}';
+    if (queueKey != _lastQueueKey) {
+      _lastQueueKey = queueKey;
+      _windowTrackIds =
+          window.items.map((item) => item.id).toList(growable: false);
+      queue.add(window.items);
+    }
+
     final itemKey = track == null
         ? ''
         : '${track.id}|${track.displayTitle}|${track.displayArtist}|${track.album}|'
@@ -85,7 +103,6 @@ class MusicAudioHandler extends BaseAudioHandler implements MediaSessionHandle {
     if (itemKey != _lastItemKey) {
       _lastItemKey = itemKey;
       mediaItem.add(track == null ? null : _mediaItemOf(track, duration));
-      queue.add(_queueWindow(player, duration));
     }
 
     final processingState = _processingStateOf(player, playing, track != null);
@@ -105,7 +122,7 @@ class MusicAudioHandler extends BaseAudioHandler implements MediaSessionHandle {
       playing: playing,
       updatePosition: player.position,
       speed: playing ? 1.0 : 0.0,
-      queueIndex: track == null ? null : _queueWindowIndex(player),
+      queueIndex: track == null ? null : window.index,
       repeatMode: player.mode == PlaybackMode.loopOne
           ? AudioServiceRepeatMode.one
           : AudioServiceRepeatMode.none,
@@ -124,6 +141,8 @@ class MusicAudioHandler extends BaseAudioHandler implements MediaSessionHandle {
   void _publishIdle() {
     _lastSignature = '';
     _lastItemKey = '';
+    _lastQueueKey = '';
+    _windowTrackIds = const [];
     _lastPushedPlaying = false;
     mediaItem.add(null);
     queue.add(const []);
@@ -173,15 +192,32 @@ class MusicAudioHandler extends BaseAudioHandler implements MediaSessionHandle {
         artUri: artUri,
       );
 
-  List<MediaItem> _queueWindow(PlayerController player, Duration duration) {
+  /// 按实际播放顺序（随机模式为洗牌顺序）构建系统队列窗口。
+  _QueueWindow _buildQueueWindow(PlayerController player, Duration duration) {
     final tracks = player.queue;
-    if (tracks.isEmpty) return const [];
-    final center = _clampIndex(player.queueIndex, tracks.length);
-    final start = (center - _queueWindowRadius).clamp(0, tracks.length).toInt();
-    final end = (center + _queueWindowRadius + 1).clamp(0, tracks.length).toInt();
+    if (tracks.isEmpty) return const _QueueWindow(<MediaItem>[], 0);
+    final order = player.playbackOrder;
+    final ordered = <Track>[];
+    if (order.length == tracks.length) {
+      for (final index in order) {
+        if (index >= 0 && index < tracks.length) ordered.add(tracks[index]);
+      }
+    }
+    final useOrder = ordered.length == tracks.length;
+    if (!useOrder) {
+      ordered
+        ..clear()
+        ..addAll(tracks);
+    }
+    final cursor = useOrder ? player.playbackOrderIndex : player.queueIndex;
+    final center = _clampIndex(cursor, ordered.length);
+    final start =
+        (center - _queueWindowRadius).clamp(0, ordered.length).toInt();
+    final end =
+        (center + _queueWindowRadius + 1).clamp(0, ordered.length).toInt();
     final items = <MediaItem>[];
     for (var i = start; i < end; i++) {
-      final track = tracks[i];
+      final track = ordered[i];
       final itemDuration = i == center
           ? duration
           : (track.duration > 0
@@ -196,15 +232,7 @@ class MusicAudioHandler extends BaseAudioHandler implements MediaSessionHandle {
         artUri: artUri,
       ));
     }
-    return items;
-  }
-
-  int? _queueWindowIndex(PlayerController player) {
-    final tracks = player.queue;
-    if (tracks.isEmpty) return null;
-    final center = _clampIndex(player.queueIndex, tracks.length);
-    final start = (center - _queueWindowRadius).clamp(0, tracks.length).toInt();
-    return center - start;
+    return _QueueWindow(items, center - start);
   }
 
   int _clampIndex(int index, int length) {
@@ -225,7 +253,11 @@ class MusicAudioHandler extends BaseAudioHandler implements MediaSessionHandle {
   Future<void> play() async {
     final player = _player;
     if (player == null) return;
-    await player.resumeWithFade();
+    if (player.error != null) {
+      await player.retryCurrent();
+    } else {
+      await player.resumeWithFade();
+    }
     _publish(force: true);
   }
 
@@ -256,10 +288,61 @@ class MusicAudioHandler extends BaseAudioHandler implements MediaSessionHandle {
   }
 
   @override
+  Future<void> skipToQueueItem(int index) async {
+    final player = _player;
+    if (player == null) return;
+    if (index < 0 || index >= _windowTrackIds.length) return;
+    final trackId = _windowTrackIds[index];
+    final tracks = player.queue;
+    final realIndex = tracks.indexWhere((track) => track.id == trackId);
+    if (realIndex < 0) return;
+    await player.playFrom(tracks, realIndex);
+    _publish(force: true);
+  }
+
+  @override
+  Future<void> setRepeatMode(AudioServiceRepeatMode repeatMode) async {
+    final player = _player;
+    if (player == null) return;
+    switch (repeatMode) {
+      case AudioServiceRepeatMode.one:
+        player.setMode(PlaybackMode.loopOne);
+        break;
+      case AudioServiceRepeatMode.none:
+      case AudioServiceRepeatMode.all:
+      case AudioServiceRepeatMode.group:
+        if (player.mode == PlaybackMode.loopOne) {
+          player.setMode(PlaybackMode.sequential);
+        }
+        break;
+    }
+    _publish(force: true);
+  }
+
+  @override
+  Future<void> setShuffleMode(AudioServiceShuffleMode shuffleMode) async {
+    final player = _player;
+    if (player == null) return;
+    if (shuffleMode == AudioServiceShuffleMode.all) {
+      if (player.mode != PlaybackMode.loopOne) {
+        player.setMode(PlaybackMode.shuffle);
+      }
+    } else if (shuffleMode == AudioServiceShuffleMode.none) {
+      if (player.mode == PlaybackMode.shuffle) {
+        player.setMode(PlaybackMode.sequential);
+      }
+    }
+    _publish(force: true);
+  }
+
+  @override
   Future<void> stop() async {
     final player = _player;
     if (player != null) {
       await player.pauseWithFade();
+      if (player.current != null) {
+        await player.seek(Duration.zero);
+      }
     }
     _publishIdle();
   }
@@ -268,4 +351,11 @@ class MusicAudioHandler extends BaseAudioHandler implements MediaSessionHandle {
   Future<void> onNotificationDeleted() async {
     await stop();
   }
+}
+
+class _QueueWindow {
+  const _QueueWindow(this.items, this.index);
+
+  final List<MediaItem> items;
+  final int index;
 }

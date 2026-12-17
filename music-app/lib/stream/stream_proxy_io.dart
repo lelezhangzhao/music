@@ -10,11 +10,28 @@ import 'stream_proxy_base.dart';
 StreamProxy createStreamProxy({AudioCache? cache}) =>
     IoStreamProxy(cache: cache is IoAudioCache ? cache : null);
 
-/// 原生端流代理：监听 127.0.0.1 随机端口，把 `/stream/{id}` 的 Range 请求
-/// 经 DataChannel 隧道转发给本地 music-agent，并将响应流式写回播放器。
-/// 已命中本地缓存时直接由本地文件提供，不再走隧道。
+/// 原生端流代理：监听 127.0.0.1（优先固定端口区间，被占用时回退随机端口），
+/// 把 `/stream/{id}` 的 Range 请求经 DataChannel 隧道转发给本地 music-agent，
+/// 并将响应流式写回播放器。已命中本地缓存时直接由本地文件提供，不再走隧道。
 class IoStreamProxy implements StreamProxy {
   IoStreamProxy({IoAudioCache? cache}) : _cache = cache;
+
+  /// 固定端口区间：让导出的 Poweramp 播放列表在 App 重启后地址仍然有效，
+  /// 无需等待重新导出即可继续播放。全部被占用时回退为系统分配随机端口。
+  static const List<int> _preferredPorts = <int>[
+    43871,
+    43872,
+    43873,
+    43874,
+    43875,
+    43876,
+    43877,
+    43878,
+    43879,
+    43880,
+  ];
+  static const Duration _providerTimeout = Duration(seconds: 10);
+  static const Duration _upstreamRequestTimeout = Duration(seconds: 20);
 
   final IoAudioCache? _cache;
   HttpServer? _server;
@@ -24,7 +41,16 @@ class IoStreamProxy implements StreamProxy {
   @override
   Future<void> start(Future<TunnelClient?> Function() tunnelProvider) async {
     _tunnelProvider = tunnelProvider;
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    HttpServer? server;
+    for (final port in _preferredPorts) {
+      try {
+        server = await HttpServer.bind(InternetAddress.loopbackIPv4, port);
+        break;
+      } on SocketException {
+        server = null;
+      }
+    }
+    server ??= await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     _server = server;
     _baseUrl = 'http://127.0.0.1:${server.port}';
     server.listen((request) {
@@ -123,7 +149,7 @@ class IoStreamProxy implements StreamProxy {
 
       TunnelClient? tunnel;
       try {
-        tunnel = await provider();
+        tunnel = await provider().timeout(_providerTimeout);
       } catch (_) {
         tunnel = null;
       }
@@ -149,11 +175,13 @@ class IoStreamProxy implements StreamProxy {
 
       TunnelResponse upstream;
       try {
-        upstream = await tunnel.request(
-          request.method,
-          upstreamPath,
-          headers: headers.isEmpty ? null : headers,
-        );
+        upstream = await tunnel
+            .request(
+              request.method,
+              upstreamPath,
+              headers: headers.isEmpty ? null : headers,
+            )
+            .timeout(_upstreamRequestTimeout);
       } catch (e) {
         response.statusCode = HttpStatus.badGateway;
         response.write('隧道请求失败: $e');

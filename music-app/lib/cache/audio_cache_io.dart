@@ -27,6 +27,11 @@ const Duration _tunnelTimeout = Duration(seconds: 15);
 const Duration _requestTimeout = Duration(seconds: 30);
 const Duration _chunkIdleTimeout = Duration(seconds: 30);
 
+/// 后台缓存分片大小与播放中的片间节流间隔：
+/// 通过 Range 分片下载，避免整首下载长期占满与播放共用的 P2P 隧道。
+const int _downloadChunkBytes = 512 * 1024;
+const Duration _downloadChunkDelay = Duration(milliseconds: 150);
+
 /// index.json 写入防抖：播放统计短时间连续变化时合并为一次落盘。
 const Duration _saveDebounce = Duration(milliseconds: 500);
 
@@ -45,7 +50,8 @@ AudioCache createAudioCache() {
 /// - 目录：Android 优先 `内部存储/Music/yue/`（需「所有文件访问」权限），
 ///   未授权时回退 `<应用支持目录>/audio_cache/`；文件按「歌手 - 歌名.ext」
 ///   命名（重名追加序号），索引与播放统计落在 `index.json`；
-/// - 播放时后台经 P2P 隧道把整首拉下来写入临时 `.part`，校验完整后原子转正；
+/// - 播放时后台经 P2P 隧道分片拉取整首写入临时 `.part`（播放中片间限速
+///   让出带宽），校验完整后原子转正；
 /// - `/stream/{id}` 命中缓存时由 [tryServe] 直接提供 HTTP Range 响应；
 /// - 公共目录下的缓存文件会通知系统媒体库扫描，便于 Poweramp 等播放器收录；
 /// - 超过上限时按「播放次数最少 → 最久未播放 → 最早缓存」淘汰。
@@ -77,12 +83,12 @@ class IoAudioCache extends AudioCache {
   int _usedBytes = 0;
   int _epoch = 0;
   String? _nowPlayingId;
+  bool _playbackActive = false;
 
   final Map<String, CacheEntryInfo> _entries = <String, CacheEntryInfo>{};
   final Map<String, TrackPlayStat> _stats = <String, TrackPlayStat>{};
 
-  final LinkedHashMap<String, Track> _queue =
-      LinkedHashMap<String, Track>();
+  final LinkedHashMap<String, Track> _queue = LinkedHashMap<String, Track>();
   final Map<String, Future<TunnelClient?> Function()> _providers =
       <String, Future<TunnelClient?> Function()>{};
   final Set<String> _scheduled = <String>{};
@@ -340,12 +346,12 @@ class IoAudioCache extends AudioCache {
     }
   }
 
-  /// 启动对账：移除索引里已不存在的文件、删除孤儿文件与残留 .part。
+  /// 启动对账：移除索引里已不存在的文件、清理残留 .part。
+  /// 不认识的普通文件可能是用户/其它应用放入的，保留不删。
   Future<void> _reconcile() async {
     final filesDir = _filesDir;
     if (filesDir == null) return;
     var changed = false;
-    final referenced = <String>{};
     final invalid = <String>[];
     final scanPaths = <String>{};
 
@@ -400,7 +406,6 @@ class IoAudioCache extends AudioCache {
           );
           changed = true;
         }
-        referenced.add(entry.file);
       } catch (_) {
         invalid.add(id);
       }
@@ -415,13 +420,12 @@ class IoAudioCache extends AudioCache {
         if (entity is! File) continue;
         final segments = entity.uri.pathSegments;
         final name = segments.isEmpty ? '' : segments.last;
-        if (name.endsWith('.part') || !referenced.contains(name)) {
-          try {
-            await entity.delete();
-            if (!name.endsWith('.part')) scanPaths.add(entity.path);
-            changed = true;
-          } catch (_) {}
-        }
+        // 只清理残留的 .part 临时文件，不认识的普通文件一律保留。
+        if (!name.endsWith('.part')) continue;
+        try {
+          await entity.delete();
+          changed = true;
+        } catch (_) {}
       }
     } catch (_) {}
 
@@ -501,6 +505,11 @@ class IoAudioCache extends AudioCache {
   }
 
   @override
+  void setPlaybackActive(bool active) {
+    _playbackActive = active;
+  }
+
+  @override
   void recordPlayback(
     Track track,
     Future<TunnelClient?> Function() tunnelProvider,
@@ -555,12 +564,13 @@ class IoAudioCache extends AudioCache {
   ) async {
     if (!_supported) return;
     if (_entries.containsKey(track.id)) return;
+    if (track.size > _limitBytes) return;
     final filesDir = _filesDir;
     if (filesDir == null) return;
     final epoch = _epoch;
 
     // 按元数据大小预估并预先腾出空间
-    if (track.size > 0 && track.size <= _limitBytes) {
+    if (track.size > 0) {
       await _makeRoomFor(track.size, protectId: track.id);
     }
 
@@ -572,78 +582,16 @@ class IoAudioCache extends AudioCache {
     }
     if (tunnel == null || tunnel.isClosed) return;
 
-    TunnelResponse response;
-    try {
-      response = await tunnel
-          .request(
-            'GET',
-            '/stream/${Uri.encodeComponent(track.id)}',
-          )
-          .timeout(_requestTimeout);
-    } catch (_) {
-      return;
-    }
-    if (response.status != 200) {
-      response.cancel();
-      return;
-    }
-    final expected =
-        int.tryParse((response.headers['content-length'] ?? '').trim());
-    if (expected != null && expected <= 0) {
-      response.cancel();
-      return;
-    }
-    if (expected != null && expected > _limitBytes) {
-      // 单曲比整个缓存上限还大，缓存无意义
-      response.cancel();
-      return;
-    }
-
     final safeId = _safeId(track.id);
     final tmp = File('${filesDir.path}/$safeId.part');
-    var written = 0;
-    var overflow = false;
-    IOSink? sink;
-    try {
-      sink = tmp.openWrite();
-      final body = response.body.timeout(
-        _chunkIdleTimeout,
-        onTimeout: (events) {
-          events
-            ..addError(TimeoutException('audio cache stream stalled'))
-            ..close();
-        },
-      );
-      await for (final chunk in body) {
-        written += chunk.length;
-        if (written > _limitBytes) {
-          overflow = true;
-          response.cancel();
-          break;
-        }
-        sink.add(chunk);
-      }
-      await sink.flush();
-      await sink.close();
-      sink = null;
-    } catch (_) {
-      try {
-        response.cancel();
-      } catch (_) {}
-      if (sink != null) {
-        try {
-          await sink.close();
-        } catch (_) {}
-      }
-      await _deleteIfExists(tmp);
-      return;
-    }
-
-    if (overflow || epoch != _epoch) {
-      await _deleteIfExists(tmp);
-      return;
-    }
-    if (written <= 0 || (expected != null && written != expected)) {
+    final written = await _downloadToTemp(
+      tunnel: tunnel,
+      path: '/stream/${Uri.encodeComponent(track.id)}',
+      tmp: tmp,
+      metadataSize: track.size,
+      epoch: epoch,
+    );
+    if (written == null || epoch != _epoch) {
       await _deleteIfExists(tmp);
       return;
     }
@@ -686,6 +634,146 @@ class IoAudioCache extends AudioCache {
       await _deleteIfExists(tmp);
       debugPrint('audio cache store failed ${track.id}: $e');
     }
+  }
+
+  /// 将曲目分片下载到临时文件；成功返回写入字节数，失败返回 null。
+  ///
+  /// 通过 Range 分片拉取：每片独立请求，播放中片间让出带宽；若对端不支持
+  /// Range（返回 200）则回退为整首流式下载。完整性优先以服务端总长度为准，
+  /// 缺失时回退到曲目元数据大小，两者都无法确定时放弃缓存，避免半截文件转正。
+  Future<int?> _downloadToTemp({
+    required TunnelClient tunnel,
+    required String path,
+    required File tmp,
+    required int metadataSize,
+    required int epoch,
+  }) async {
+    var total = metadataSize > 0 ? metadataSize : 0;
+    if (total > _limitBytes) return null;
+    IOSink? sink;
+    var written = 0;
+    var offset = 0;
+    try {
+      sink = tmp.openWrite();
+      while (true) {
+        if (epoch != _epoch || _disposed) return null;
+        final requestEnd = total > 0
+            ? (offset + _downloadChunkBytes - 1).clamp(offset, total - 1)
+            : offset + _downloadChunkBytes - 1;
+        TunnelResponse response;
+        try {
+          response = await tunnel.request(
+            'GET',
+            path,
+            headers: <String, String>{
+              'range': 'bytes=$offset-$requestEnd',
+            },
+          ).timeout(_requestTimeout);
+        } catch (_) {
+          return null;
+        }
+
+        if (response.status == HttpStatus.partialContent) {
+          final cr = _parseContentRange(response.headers['content-range']);
+          if (cr == null ||
+              cr.start != offset ||
+              cr.end < cr.start ||
+              cr.total <= 0 ||
+              cr.total > _limitBytes) {
+            response.cancel();
+            return null;
+          }
+          total = cr.total;
+          final expected = cr.end - cr.start + 1;
+          final chunkWritten = await _pumpChunk(response, sink, written, epoch);
+          if (chunkWritten != expected) return null;
+          written += chunkWritten;
+          offset += chunkWritten;
+        } else if (offset == 0 && response.status == HttpStatus.ok) {
+          // 对端不支持 Range：退回整首流式下载，仍按总长度校验完整性。
+          final contentLength =
+              int.tryParse((response.headers['content-length'] ?? '').trim());
+          if (contentLength != null && contentLength > 0) total = contentLength;
+          if (total <= 0 || total > _limitBytes) {
+            response.cancel();
+            return null;
+          }
+          final chunkWritten = await _pumpChunk(response, sink, written, epoch);
+          written += chunkWritten;
+          break;
+        } else {
+          response.cancel();
+          return null;
+        }
+
+        if (offset >= total) break;
+        // 播放中在分片之间让出隧道带宽，避免缓存下载抢占正在播放的音频流。
+        if (_playbackActive) {
+          await Future<void>.delayed(_downloadChunkDelay);
+        }
+      }
+    } catch (_) {
+      return null;
+    } finally {
+      if (sink != null) {
+        try {
+          await sink.flush();
+        } catch (_) {}
+        try {
+          await sink.close();
+        } catch (_) {}
+      }
+    }
+    if (epoch != _epoch || _disposed) return null;
+    if (written <= 0 || written != total) return null;
+    return written;
+  }
+
+  Future<int> _pumpChunk(
+    TunnelResponse response,
+    IOSink sink,
+    int alreadyWritten,
+    int epoch,
+  ) async {
+    var chunkWritten = 0;
+    final body = response.body.timeout(
+      _chunkIdleTimeout,
+      onTimeout: (events) {
+        events
+          ..addError(TimeoutException('audio cache stream stalled'))
+          ..close();
+      },
+    );
+    await for (final chunk in body) {
+      if (epoch != _epoch || _disposed) {
+        response.cancel();
+        throw StateError('audio cache download canceled');
+      }
+      chunkWritten += chunk.length;
+      if (alreadyWritten + chunkWritten > _limitBytes) {
+        response.cancel();
+        throw StateError('audio cache download exceeds limit');
+      }
+      sink.add(chunk);
+    }
+    return chunkWritten;
+  }
+
+  static _ContentRange? _parseContentRange(String? header) {
+    if (header == null) return null;
+    final value = header.trim();
+    if (!value.toLowerCase().startsWith('bytes ')) return null;
+    final rest = value.substring(6).trim();
+    final slash = rest.indexOf('/');
+    if (slash <= 0) return null;
+    final range = rest.substring(0, slash).trim();
+    final total = int.tryParse(rest.substring(slash + 1).trim());
+    final dash = range.indexOf('-');
+    if (dash <= 0 || total == null) return null;
+    final start = int.tryParse(range.substring(0, dash).trim());
+    final end = int.tryParse(range.substring(dash + 1).trim());
+    if (start == null || end == null) return null;
+    return _ContentRange(start, end, total);
   }
 
   Future<void> _deleteIfExists(File file) async {
@@ -791,13 +879,20 @@ class IoAudioCache extends AudioCache {
     _scheduled.clear();
     final filesDir = _filesDir;
     if (filesDir != null) {
+      final cachedFiles = <String>{
+        for (final entry in _entries.values) entry.file,
+      };
       final removedPaths = <String>[];
       try {
         await for (final entity in filesDir.list()) {
           if (entity is! File) continue;
+          final segments = entity.uri.pathSegments;
+          final name = segments.isEmpty ? '' : segments.last;
+          // 只清理缓存索引引用的文件与 .part 临时文件，保留未知普通文件。
+          if (!cachedFiles.contains(name) && !name.endsWith('.part')) continue;
           try {
             await entity.delete();
-            removedPaths.add(entity.path);
+            if (!name.endsWith('.part')) removedPaths.add(entity.path);
           } catch (_) {}
         }
       } catch (_) {}
@@ -1066,6 +1161,14 @@ class _RangeSpec {
   final int start;
   final int end;
   final bool partial;
+}
+
+class _ContentRange {
+  const _ContentRange(this.start, this.end, this.total);
+
+  final int start;
+  final int end;
+  final int total;
 }
 
 class _StorageInfo {
