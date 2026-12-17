@@ -146,6 +146,9 @@ abstract class AudioCache extends ChangeNotifier {
   /// 发起存储授权引导（Android 打开「所有文件访问」设置页）；返回是否成功打开。
   Future<bool> requestStorageAccess();
 
+  /// 等待缓存初始化完成（幂等）；用于依赖索引/目录就绪的调用方。
+  Future<void> ensureInitialized() async {}
+
   /// 重新检测存储权限与缓存目录（授权返回后调用），必要时切换目录。
   Future<void> reloadLocation();
 

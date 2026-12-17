@@ -270,10 +270,16 @@ class AppController extends ChangeNotifier {
     if (client == null || streamProxy == null) {
       throw const PowerampPlaylistException('尚未登录，无法导出播放列表');
     }
-    if (cache == null || !cache.isSupported) {
+    if (cache == null) {
       throw const PowerampPlaylistException('当前平台不支持导出本地播放列表');
     }
     await ensureProxyReady();
+    // 启动时缓存目录/索引仍在异步初始化，必须等就绪后再生成播放列表，
+    // 否则自动刷新会静默失败导致播放列表端口停留在旧值。
+    await cache.ensureInitialized();
+    if (!cache.isSupported) {
+      throw const PowerampPlaylistException('当前平台不支持导出本地播放列表');
+    }
     final stats = cache.stats;
     if (!stats.supported || !stats.external || stats.rootPath.isEmpty) {
       throw const PowerampPlaylistException(

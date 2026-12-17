@@ -105,7 +105,9 @@ class IoAudioCache extends AudioCache {
       );
 
   /// 初始化：读取索引、校正文件、执行一次超限清理。
+  @override
   Future<void> ensureInitialized() async {
+    if (_readyCompleter.isCompleted) return;
     if (_initializing) {
       await _readyCompleter.future;
       return;

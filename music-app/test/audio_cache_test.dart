@@ -261,4 +261,48 @@ void main() {
     expect(kept.contains('s49'), isFalse);
     cache.dispose();
   });
+
+  test('ensureInitialized 幂等：就绪后重复调用不重新加载索引', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final filesDir = Directory('${tmp.path}/audio_cache/files');
+    await filesDir.create(recursive: true);
+    await File('${filesDir.path}/a.mp3').writeAsBytes([1]);
+    final indexFile = File('${tmp.path}/audio_cache/index.json');
+    await indexFile.writeAsString(
+      jsonEncode(<String, dynamic>{
+        'version': 1,
+        'entries': {
+          'a': {'file': 'a.mp3', 'size': 1, 'ext': 'mp3', 'created_at': 1},
+        },
+        'stats': <String, dynamic>{},
+      }),
+    );
+
+    final cache = IoAudioCache(directory: tmp);
+    await Future.wait([cache.ensureInitialized(), cache.ensureInitialized()]);
+    expect(cache.isSupported, isTrue);
+    expect(cache.stats.entryCount, 1);
+
+    // 已就绪后外部改动 index.json，再次等待应直接返回而不重置内存索引
+    await File('${filesDir.path}/b.mp3').writeAsBytes([1, 2]);
+    await indexFile.writeAsString(
+      jsonEncode(<String, dynamic>{
+        'version': 1,
+        'entries': {
+          'a': {'file': 'a.mp3', 'size': 1, 'ext': 'mp3', 'created_at': 1},
+          'b': {'file': 'b.mp3', 'size': 2, 'ext': 'mp3', 'created_at': 2},
+        },
+        'stats': <String, dynamic>{},
+      }),
+    );
+    await cache.ensureInitialized();
+    expect(cache.stats.entryCount, 1);
+    cache.dispose();
+  });
 }
