@@ -14,6 +14,7 @@ import (
 
 	"music-server/internal/auth"
 	"music-server/internal/config"
+	"music-server/internal/recommend"
 	"music-server/internal/signal"
 	"music-server/internal/store"
 	"music-server/internal/turn"
@@ -64,6 +65,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/library/artists", s.userAuth(s.handleArtists))
 	mux.HandleFunc("POST /api/v1/library/tracks/tags", s.userAuth(s.handleUpdateTags))
 	mux.HandleFunc("DELETE /api/v1/library/tags", s.userAuth(s.handleDeleteTag))
+	mux.HandleFunc("POST /api/v1/recommend/daily", s.userAuth(s.handleDailyRecommend))
 	mux.HandleFunc("POST /api/v1/connect/session", s.userAuth(s.handleConnectSession))
 
 	// APP 热更新：公开发布清单与文件下载（版本化文件名不可变，支持 Range 断点续传）
@@ -331,6 +333,61 @@ func (s *Server) handleArtists(w http.ResponseWriter, r *http.Request, _ string)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"artists": artists})
+}
+
+type dailyRecommendReq struct {
+	AgentID    string            `json:"agent_id"`
+	Date       string            `json:"date"`
+	Limit      int               `json:"limit"`
+	ExcludeIDs []string          `json:"exclude_ids"`
+	Profile    recommend.Profile `json:"profile"`
+}
+
+func (s *Server) handleDailyRecommend(w http.ResponseWriter, r *http.Request, user string) {
+	var req dailyRecommendReq
+	if err := decodeJSON(w, r, &req, 1<<20); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	date := strings.TrimSpace(req.Date)
+	if date == "" {
+		date = time.Now().Format("2006-01-02")
+	} else {
+		parsed, err := time.Parse("2006-01-02", date)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "bad_request", "date must be YYYY-MM-DD")
+			return
+		}
+		date = parsed.Format("2006-01-02")
+	}
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 30
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	agentID, ok := s.resolveAgentID(req.AgentID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "agent_unknown", "unknown agent")
+		return
+	}
+	profile := req.Profile.Sanitized(200)
+	pool, err := s.store.RecommendPool(agentID, user)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	seed := user + "|" + agentID + "|" + date
+	tracks := recommend.Pick(pool, profile, req.ExcludeIDs, seed, limit)
+	if tracks == nil {
+		tracks = []store.Track{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"date":   date,
+		"tracks": tracks,
+		"total":  len(tracks),
+	})
 }
 
 type updateTagsReq struct {

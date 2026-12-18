@@ -2,6 +2,7 @@ package store
 
 import (
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -112,6 +113,142 @@ func TestFacetsCacheHitAndInvalidation(t *testing.T) {
 	}
 	if len(afterDelete.UserTags) != 0 {
 		t.Fatalf("user_tags after delete = %+v, want empty", afterDelete.UserTags)
+	}
+}
+
+func trackByID(t *testing.T, tracks []Track, id string) Track {
+	t.Helper()
+	for _, tr := range tracks {
+		if tr.ID == id {
+			return tr
+		}
+	}
+	t.Fatalf("track %s not found in pool", id)
+	return Track{}
+}
+
+func TestRecommendPool(t *testing.T) {
+	s := newTestStore(t)
+	mustSync(t, s, "agent-1", true, []Track{
+		{
+			ID: "t2", RID: "r2", Title: "B", Artist: "歌手乙", Album: "专辑B", Ext: "mp3",
+			Size: 1024, Mtime: 1700000002, Duration: 210.5, Lang: "zh", Category: "华语",
+			Composer: "作曲乙", Genre: "Pop", Year: 2002,
+			Artists: []string{"Bob", "Alice"}, Tags: []string{"zeta", "alpha"},
+		},
+		{
+			ID: "t1", RID: "r1", Title: "A", Artist: "歌手甲", Album: "专辑A", Ext: "flac",
+			Size: 2048, Mtime: 1700000001, Duration: 190, Lang: "zh", Category: "华语",
+			Composer: "作曲甲", Genre: "Rock", Year: 2001,
+			Artists: []string{"Alice"}, Tags: []string{"beta", "alpha"},
+		},
+		{ID: "t3", Title: "C", Artist: "歌手丙", Ext: "mp3"},
+	}, nil)
+	mustSync(t, s, "agent-2", true, []Track{
+		{ID: "t1", Title: "X", Artist: "别的", Artists: []string{"别的"}, Ext: "mp3", Tags: []string{"alpha"}},
+		{ID: "x9", Title: "Y", Artist: "别的2", Ext: "mp3"},
+	}, nil)
+
+	if err := s.UpdateUserTags("u1", "agent-1", []string{"t1"}, []string{"红心", "治愈"}, nil); err != nil {
+		t.Fatalf("update u1 tags t1: %v", err)
+	}
+	if err := s.UpdateUserTags("u1", "agent-1", []string{"t2"}, []string{"红心"}, nil); err != nil {
+		t.Fatalf("update u1 tags t2: %v", err)
+	}
+	if err := s.UpdateUserTags("u2", "agent-1", []string{"t1"}, []string{"u2独有"}, nil); err != nil {
+		t.Fatalf("update u2 tags t1: %v", err)
+	}
+	if err := s.UpdateUserTags("u1", "agent-2", []string{"x9"}, []string{"跨agent"}, nil); err != nil {
+		t.Fatalf("update u1 tags x9: %v", err)
+	}
+
+	pool, err := s.RecommendPool("agent-1", "u1")
+	if err != nil {
+		t.Fatalf("recommend pool: %v", err)
+	}
+	if pool == nil {
+		t.Fatal("pool is nil, want non-nil slice")
+	}
+	if len(pool) != 3 {
+		t.Fatalf("len(pool) = %d, want 3 (only agent-1 tracks)", len(pool))
+	}
+	gotOrder := make([]string, len(pool))
+	for i, tr := range pool {
+		gotOrder[i] = tr.ID
+	}
+	if !reflect.DeepEqual(gotOrder, []string{"t1", "t2", "t3"}) {
+		t.Fatalf("pool order = %v, want [t1 t2 t3]", gotOrder)
+	}
+
+	t1 := trackByID(t, pool, "t1")
+	if t1.Title != "A" || t1.RID != "r1" || t1.Album != "专辑A" || t1.Ext != "flac" ||
+		t1.Size != 2048 || t1.Mtime != 1700000001 || t1.Duration != 190 ||
+		t1.Lang != "zh" || t1.Category != "华语" || t1.Composer != "作曲甲" || t1.Genre != "Rock" || t1.Year != 2001 {
+		t.Fatalf("t1 fields not loaded correctly: %+v", t1)
+	}
+	if !reflect.DeepEqual(t1.Artists, []string{"Alice"}) {
+		t.Fatalf("t1.Artists = %v, want [Alice]", t1.Artists)
+	}
+	if !reflect.DeepEqual(t1.Tags, []string{"alpha", "beta"}) {
+		t.Fatalf("t1.Tags = %v, want [alpha beta] (ascending)", t1.Tags)
+	}
+	if !reflect.DeepEqual(t1.UserTags, []string{"治愈", "红心"}) {
+		t.Fatalf("t1.UserTags = %v, want [治愈 红心] (ascending)", t1.UserTags)
+	}
+
+	t2 := trackByID(t, pool, "t2")
+	if !reflect.DeepEqual(t2.Artists, []string{"Alice", "Bob"}) {
+		t.Fatalf("t2.Artists = %v, want [Alice Bob] (ascending)", t2.Artists)
+	}
+	if !reflect.DeepEqual(t2.Tags, []string{"alpha", "zeta"}) {
+		t.Fatalf("t2.Tags = %v, want [alpha zeta] (ascending)", t2.Tags)
+	}
+	if !reflect.DeepEqual(t2.UserTags, []string{"红心"}) {
+		t.Fatalf("t2.UserTags = %v, want [红心]", t2.UserTags)
+	}
+
+	t3 := trackByID(t, pool, "t3")
+	if len(t3.Artists) != 0 || len(t3.Tags) != 0 || len(t3.UserTags) != 0 {
+		t.Fatalf("t3 children = artists:%v tags:%v user_tags:%v, want empty", t3.Artists, t3.Tags, t3.UserTags)
+	}
+
+	for _, tr := range pool {
+		if tr.Title == "X" {
+			t.Fatalf("agent-2 track leaked into agent-1 pool: %+v", tr)
+		}
+		for _, tag := range tr.UserTags {
+			if tag == "u2独有" || tag == "跨agent" {
+				t.Fatalf("unrelated user tag %q leaked into track %s", tag, tr.ID)
+			}
+		}
+	}
+
+	// userID 为空（或空白）时跳过 user_tags，UserTags 保持为空。
+	for _, userID := range []string{"", "   "} {
+		noUser, err := s.RecommendPool("agent-1", userID)
+		if err != nil {
+			t.Fatalf("recommend pool userID=%q: %v", userID, err)
+		}
+		if len(noUser) != 3 {
+			t.Fatalf("userID=%q: len(pool) = %d, want 3", userID, len(noUser))
+		}
+		for _, tr := range noUser {
+			if len(tr.UserTags) != 0 {
+				t.Fatalf("userID=%q: track %s UserTags = %v, want empty", userID, tr.ID, tr.UserTags)
+			}
+		}
+		if got := trackByID(t, noUser, "t2"); !reflect.DeepEqual(got.Tags, []string{"alpha", "zeta"}) {
+			t.Fatalf("userID=%q: t2.Tags = %v, want [alpha zeta]", userID, got.Tags)
+		}
+	}
+
+	// 空 agent 返回非 nil 空切片。
+	empty, err := s.RecommendPool("empty-agent", "u1")
+	if err != nil {
+		t.Fatalf("recommend pool empty agent: %v", err)
+	}
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("empty agent pool = %#v, want non-nil empty slice", empty)
 	}
 }
 

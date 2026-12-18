@@ -29,6 +29,18 @@ class LoginResult {
   final String username;
 }
 
+class DailyRecommendResult {
+  const DailyRecommendResult({
+    required this.date,
+    required this.tracks,
+    required this.total,
+  });
+
+  final String date;
+  final List<Track> tracks;
+  final int total;
+}
+
 class ApiClient {
   ApiClient(String baseUrl) : _baseUrl = _normalize(baseUrl);
 
@@ -269,6 +281,41 @@ class ApiClient {
     if (resp.statusCode != 200) _throwHttp(resp);
     final map = await _decodeMap(resp);
     return AppReleaseInfo.fromJson(map);
+  }
+
+  /// 每日推荐：按 6 维风格画像与近几天已推荐 id 请求当天推荐曲目。
+  Future<DailyRecommendResult> dailyRecommend({
+    required String date,
+    Map<String, dynamic> profile = const {},
+    List<String> excludeIds = const [],
+    String agentId = '',
+    int limit = 30,
+  }) async {
+    final resp = await _http
+        .post(
+          _uri('/api/v1/recommend/daily'),
+          headers: _headers(json: true),
+          body: jsonEncode({
+            if (agentId.isNotEmpty) 'agent_id': agentId,
+            'date': date,
+            'limit': limit,
+            'exclude_ids': excludeIds,
+            'profile': profile,
+          }),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) _throwHttp(resp);
+    final map = await _decodeMap(resp);
+    final tracks = (map['tracks'] as List?)
+            ?.whereType<Map>()
+            .map((e) => Track.fromJson(e.cast<String, dynamic>()))
+            .toList() ??
+        const <Track>[];
+    return DailyRecommendResult(
+      date: (map['date'] ?? date).toString(),
+      tracks: tracks,
+      total: (map['total'] as num?)?.toInt() ?? tracks.length,
+    );
   }
 
   /// 把发布清单里的相对 API 路径解析成完整 URL（保留 baseUrl 路径前缀）。

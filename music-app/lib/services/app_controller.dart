@@ -50,6 +50,9 @@ class AppController extends ChangeNotifier {
 
   AppUpdateController? get update => _update;
 
+  /// 本地偏好实例（init() 后非空）；供每日推荐缓存复用，与 favorites 共用同一实例。
+  SharedPreferences? get prefs => _prefs;
+
   Future<void>? _proxyReady;
   Future<PowerampPlaylistResult>? _powerampExport;
   BluetoothPlaybackCoordinator? _bluetoothCoordinator;

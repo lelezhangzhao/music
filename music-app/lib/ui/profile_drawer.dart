@@ -9,7 +9,7 @@ import 'cache_sheet.dart';
 import 'theme.dart';
 
 /// 左侧「我的」侧边栏里可触发的动作，由首页统一分发。
-enum ProfileAction { history, favorites, cache, update, logout }
+enum ProfileAction { dailyRecommend, history, favorites, cache, update, logout }
 
 class ProfileDrawer extends StatelessWidget {
   const ProfileDrawer({
@@ -196,6 +196,14 @@ class _ProfileDrawerBody extends StatelessWidget {
                 _card(
                   child: Column(
                     children: [
+                      _ActionRow(
+                        icon: Icons.auto_awesome_rounded,
+                        iconColor: AppColors.accent,
+                        title: '每日推荐',
+                        subtitle: '根据你的听歌风格 · 每日 30 首',
+                        onTap: () => onAction(ProfileAction.dailyRecommend),
+                      ),
+                      _rowDivider(),
                       _ActionRow(
                         icon: Icons.favorite_rounded,
                         iconColor: AppColors.danger,

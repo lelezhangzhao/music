@@ -588,6 +588,101 @@ func (s *Store) attachChildren(agentID, userID string, tracks []Track) error {
 	return nil
 }
 
+// RecommendPool 一次性读取某 agent 的全库曲目，并内存装配 Artists / Tags / UserTags。
+// userID TrimSpace 后为空时跳过 user_tags 查询（UserTags 保持为空）。
+// 返回切片非 nil（空库返回 []Track{}）；子列表均按升序返回。
+// 不复用 attachChildren：后者按页内 id 拼 IN 占位符，全库量级会超过 SQLite 变量上限。
+func (s *Store) RecommendPool(agentID, userID string) ([]Track, error) {
+	rows, err := s.db.Query(`SELECT t.id, COALESCE(t.rid,''), t.title, t.artist, COALESCE(t.album,''), t.ext, t.size, t.mtime,
+		t.duration, t.lang, t.category, t.composer, t.genre, t.year
+		FROM tracks t WHERE t.agent_id = ? ORDER BY t.id`, agentID)
+	if err != nil {
+		return nil, err
+	}
+	tracks := make([]Track, 0, 256)
+	index := make(map[string]int)
+	for rows.Next() {
+		var t Track
+		if err := rows.Scan(&t.ID, &t.RID, &t.Title, &t.Artist, &t.Album, &t.Ext, &t.Size, &t.Mtime,
+			&t.Duration, &t.Lang, &t.Category, &t.Composer, &t.Genre, &t.Year); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		index[t.ID] = len(tracks)
+		tracks = append(tracks, t)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	artists, err := s.queryTrackChildPairs(`SELECT track_id, name FROM track_artists WHERE agent_id = ? ORDER BY track_id, name`, agentID)
+	if err != nil {
+		return nil, err
+	}
+	for _, pair := range artists {
+		if i, ok := index[pair[0]]; ok {
+			tracks[i].Artists = append(tracks[i].Artists, pair[1])
+		}
+	}
+
+	tags, err := s.queryTrackChildPairs(`SELECT track_id, tag FROM track_tags WHERE agent_id = ? ORDER BY track_id, tag`, agentID)
+	if err != nil {
+		return nil, err
+	}
+	for _, pair := range tags {
+		if i, ok := index[pair[0]]; ok {
+			tracks[i].Tags = append(tracks[i].Tags, pair[1])
+		}
+	}
+
+	if strings.TrimSpace(userID) != "" {
+		userTags, err := s.queryTrackChildPairs(`SELECT track_id, tag FROM user_tags WHERE user_id = ? AND agent_id = ? ORDER BY track_id, tag`, userID, agentID)
+		if err != nil {
+			return nil, err
+		}
+		for _, pair := range userTags {
+			if i, ok := index[pair[0]]; ok {
+				tracks[i].UserTags = append(tracks[i].UserTags, pair[1])
+			}
+		}
+	}
+
+	for i := range tracks {
+		sort.Strings(tracks[i].Artists)
+		sort.Strings(tracks[i].Tags)
+		sort.Strings(tracks[i].UserTags)
+	}
+	return tracks, nil
+}
+
+func (s *Store) queryTrackChildPairs(query string, args ...any) ([][2]string, error) {
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	out := make([][2]string, 0, 64)
+	for rows.Next() {
+		var id, value string
+		if err := rows.Scan(&id, &value); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out = append(out, [2]string{id, value})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (s *Store) simpleFacets(agentID string, f Filter, dimension, column string, limit int) ([]FacetItem, error) {
 	cond, args := buildWhere(agentID, f, dimension)
 	query := `SELECT t.` + column + ` AS v, COUNT(*) AS c FROM tracks t

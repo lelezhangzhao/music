@@ -12,6 +12,7 @@ import '../services/notification_permission.dart';
 import '../services/p2p_connection.dart';
 import '../services/player_controller.dart';
 import 'cache_sheet.dart';
+import 'daily_recommend_page.dart';
 import 'filter_sheet.dart';
 import 'history_page.dart';
 import 'player_bar.dart';
@@ -536,6 +537,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _openDailyRecommend() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DailyRecommendPage(controller: widget.controller),
+      ),
+    );
+  }
+
   void _toggleProfileDrawer() {
     FocusManager.instance.primaryFocus?.unfocus();
     final state = _profileScaffoldKey.currentState;
@@ -550,6 +559,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void _handleProfileAction(ProfileAction action) {
     _profileScaffoldKey.currentState?.closeDrawer();
     switch (action) {
+      case ProfileAction.dailyRecommend:
+        unawaited(_openDailyRecommend());
+        break;
       case ProfileAction.history:
         unawaited(_openPlaybackHistory());
         break;
