@@ -5,6 +5,7 @@ import 'package:flutter/rendering.dart' show ScrollDirection;
 
 import '../lyrics/lrc.dart';
 import '../lyrics/lyrics_repository.dart';
+import '../services/app_controller.dart';
 import '../services/lyrics_controller.dart';
 import '../services/player_controller.dart';
 import 'player_bar.dart';
@@ -12,10 +13,18 @@ import 'theme.dart';
 
 /// 全屏歌词页：当前句高亮、点行跳转、手动滚动后显示「回到当前」。
 class LyricsPage extends StatefulWidget {
-  const LyricsPage({super.key, required this.player, required this.lyrics});
+  const LyricsPage({
+    super.key,
+    required this.player,
+    required this.lyrics,
+    this.controller,
+  });
 
   final PlayerController player;
   final LyricsController lyrics;
+
+  /// 传入后在标题栏显示当前播放曲目的收藏图标。
+  final AppController? controller;
 
   @override
   State<LyricsPage> createState() => _LyricsPageState();
@@ -309,6 +318,12 @@ class _LyricsPageState extends State<LyricsPage> {
                   ],
                 ),
               ),
+              if (widget.controller != null && track != null)
+                FavoriteIconButton(
+                  controller: widget.controller!,
+                  track: track,
+                  iconSize: 23,
+                ),
               PopupMenuButton<String>(
                 tooltip: '歌词选项',
                 icon: const Icon(

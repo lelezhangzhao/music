@@ -1,5 +1,9 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
+import '../models/models.dart';
+import '../services/app_controller.dart';
 import '../services/lyrics_controller.dart';
 import '../services/play_queue.dart';
 import '../services/player_controller.dart';
@@ -8,15 +12,64 @@ import 'theme.dart';
 import 'volume_sheet.dart';
 
 class PlayerBar extends StatefulWidget {
-  const PlayerBar({super.key, required this.player, this.lyrics});
+  const PlayerBar({
+    super.key,
+    required this.player,
+    this.lyrics,
+    this.controller,
+  });
 
   final PlayerController player;
 
   /// 传入后点击播放条左侧信息区可进入全屏歌词页；避免在歌词页内部递归嵌套时为 null。
   final LyricsController? lyrics;
 
+  /// 传入后当前播放曲目旁显示收藏图标，支持一键收藏/取消收藏。
+  final AppController? controller;
+
   @override
   State<PlayerBar> createState() => _PlayerBarState();
+}
+
+/// 当前播放曲目的收藏按钮：监听 AppController 刷新状态，点击切换收藏并持久化。
+class FavoriteIconButton extends StatelessWidget {
+  const FavoriteIconButton({
+    super.key,
+    required this.controller,
+    required this.track,
+    this.iconSize = 21,
+    this.inactiveColor = AppColors.textSecondary,
+    this.compact = false,
+  });
+
+  final AppController controller;
+  final Track track;
+  final double iconSize;
+  final Color inactiveColor;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: controller,
+      builder: (context, _) {
+        final favorite = controller.isFavorite(track.id);
+        return IconButton(
+          tooltip: favorite ? '取消收藏' : '收藏',
+          onPressed: () => unawaited(controller.toggleFavorite(track)),
+          padding: compact ? EdgeInsets.zero : null,
+          constraints: compact
+              ? const BoxConstraints(minWidth: 34, minHeight: 38)
+              : null,
+          icon: Icon(
+            favorite ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+            size: iconSize,
+            color: favorite ? AppColors.danger : inactiveColor,
+          ),
+        );
+      },
+    );
+  }
 }
 
 class _PlayerBarState extends State<PlayerBar> {
@@ -76,7 +129,11 @@ class _PlayerBarState extends State<PlayerBar> {
     if (lyrics == null) return;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => LyricsPage(player: widget.player, lyrics: lyrics),
+        builder: (_) => LyricsPage(
+          player: widget.player,
+          lyrics: lyrics,
+          controller: widget.controller,
+        ),
       ),
     );
   }
@@ -178,6 +235,12 @@ class _PlayerBarState extends State<PlayerBar> {
                   ),
                 ),
               ),
+              if (widget.controller != null)
+                FavoriteIconButton(
+                  controller: widget.controller!,
+                  track: track,
+                  compact: true,
+                ),
               IconButton(
                 tooltip: '播放模式：${player.mode.label}',
                 onPressed: () {
@@ -206,6 +269,8 @@ class _PlayerBarState extends State<PlayerBar> {
               IconButton(
                 tooltip: '音量 ${player.volumePercent}%',
                 onPressed: () => showVolumeSheet(context, player: player),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 34, minHeight: 38),
                 icon: Icon(
                   _volumeIcon(player.volumePercent),
                   size: 20,
@@ -215,6 +280,8 @@ class _PlayerBarState extends State<PlayerBar> {
               IconButton(
                 tooltip: '上一首',
                 onPressed: player.previous,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
                 icon: const Icon(
                   Icons.skip_previous_rounded,
                   size: 28,
@@ -241,6 +308,11 @@ class _PlayerBarState extends State<PlayerBar> {
                     : IconButton(
                         tooltip: player.playing ? '暂停' : '播放',
                         onPressed: player.toggle,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
+                        ),
                         icon: Icon(
                           player.playing
                               ? Icons.pause_rounded
@@ -253,6 +325,8 @@ class _PlayerBarState extends State<PlayerBar> {
               IconButton(
                 tooltip: '下一首',
                 onPressed: player.next,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
                 icon: const Icon(
                   Icons.skip_next_rounded,
                   size: 28,

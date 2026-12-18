@@ -72,6 +72,7 @@ void main() {
   test('安装包内置 release note 资产包含当前发版版本', () async {
     final notes = await AppReleaseNotes.loadBundled();
     expect(notes[23], isNotEmpty);
+    expect(notes[24], isNotEmpty);
   });
 
   test('内置 release note 解析与跨版本汇总', () {

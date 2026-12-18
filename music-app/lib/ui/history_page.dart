@@ -97,7 +97,7 @@ class PlaybackHistoryPage extends StatelessWidget {
                             ),
                           ),
                   ),
-                  PlayerBar(player: player),
+                  PlayerBar(player: player, controller: controller),
                 ],
               );
             },
