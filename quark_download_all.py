@@ -6,6 +6,7 @@
 """
 import argparse
 import json
+from collections import deque
 import os
 import queue
 import re
@@ -463,8 +464,8 @@ def download_one(s, url, path):
     raise RetryableError("下载失败(重试耗尽)")
 
 
-def process_share(s, rid, title, url, target_fid, dest_dir, single_batch=True):
-    """处理单个分享链接，返回记录 dict"""
+def prepare_share(s, rid, url):
+    """解析分享链接并列出文件；返回 (pwd_id, stoken, files) 或 gone 记录 dict"""
     pwd_id = parse_pwd_id(url)
     t = api_post(s, H_TOKEN, {"pwd_id": pwd_id, "passcode": ""})
     if t.get("code") != 0:
@@ -473,6 +474,11 @@ def process_share(s, rid, title, url, target_fid, dest_dir, single_batch=True):
     files = list_share_files(s, pwd_id, stoken)
     if not files:
         return {"id": rid, "status": "gone", "error": "empty_share", "ts": int(time.time())}
+    return pwd_id, stoken, files
+
+
+def download_share(s, rid, pwd_id, stoken, files, target_fid, dest_dir, single_batch=True):
+    """下载已解析好的分享文件，返回 done 记录 dict"""
     total_saved = []
     local_files = []
     total_bytes = 0
@@ -532,6 +538,15 @@ def process_share(s, rid, title, url, target_fid, dest_dir, single_batch=True):
             time.sleep(0.2)
     return {"id": rid, "status": "done", "files": local_files, "saved_fids": total_saved,
             "bytes": total_bytes, "ts": int(time.time())}
+
+
+def process_share(s, rid, title, url, target_fid, dest_dir, single_batch=True):
+    """处理单个分享链接，返回记录 dict"""
+    prep = prepare_share(s, rid, url)
+    if isinstance(prep, dict):
+        return prep
+    pwd_id, stoken, files = prep
+    return download_share(s, rid, pwd_id, stoken, files, target_fid, dest_dir, single_batch)
 
 
 def load_excel_links():
@@ -594,7 +609,7 @@ def write_progress(extra=None):
 
 
 def main():
-    global PROGRESS_FILE
+    global PROGRESS_FILE, LOG, STATE_FILE
     ap = argparse.ArgumentParser()
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0)
@@ -605,9 +620,15 @@ def main():
     ap.add_argument("--retry-failed", action="store_true")
     ap.add_argument("--mode", choices=["direct", "save"], default="direct")
     ap.add_argument("--progress-file", default=PROGRESS_FILE)
+    ap.add_argument("--log-file", default=LOG)
+    ap.add_argument("--state-file", default=STATE_FILE)
+    ap.add_argument("--large-threshold-mb", type=float, default=100.0,
+                    help="单分享总大小达到该值视为大文件，默认100MB")
     args = ap.parse_args()
 
     PROGRESS_FILE = args.progress_file
+    LOG = args.log_file
+    STATE_FILE = args.state_file
 
     DIRECT_MODE[0] = (args.mode == "direct")
     log("模式=%s" % ("direct(分享直链，不转存)" if DIRECT_MODE[0] else "save(先转存网盘再下载)"))
@@ -622,6 +643,8 @@ def main():
 
     os.makedirs(args.dest, exist_ok=True)
     log("启动: workers=%s limit=%s dest=%s" % (args.workers, args.limit, args.dest))
+    log("大小文件调度: 大文件阈值=%.0fMB；小文件未完成时最多%d线程下大文件，小文件完成后%d线程下大文件" % (
+        args.large_threshold_mb, min(4, args.workers), args.workers))
 
     links = load_excel_links()
     state = load_state()
@@ -665,19 +688,70 @@ def main():
     log("网盘目标目录 fid=%s" % target_fid)
     main_sess.close()
 
-    q = queue.Queue()
-    for it in todo:
-        q.put(it)
-
     state_lock = threading.Lock()
+    work_cond = threading.Condition()
+    pending_q = deque(todo)
+    large_q = deque()
+    sched = {"active_large": 0, "pending_inflight": 0}
+    large_threshold = int(args.large_threshold_mb * 1024 * 1024)
+    large_limit_while_small = min(4, args.workers)
+
+    def next_task():
+        """返回 ("large"|"pending", item) 或 (None, None)；large 任务已占好并发名额"""
+        with work_cond:
+            while True:
+                if _auth_bad.is_set():
+                    return None, None
+                small_phase = bool(pending_q) or sched["pending_inflight"] > 0
+                limit = large_limit_while_small if small_phase else args.workers
+                if large_q and sched["active_large"] < limit:
+                    sched["active_large"] += 1
+                    return "large", large_q.popleft()
+                if pending_q:
+                    sched["pending_inflight"] += 1
+                    return "pending", pending_q.popleft()
+                if sched["active_large"] == 0 and sched["pending_inflight"] == 0:
+                    return None, None
+                work_cond.wait(timeout=1.0)
+
+    def save_record(rid, rec, attempts):
+        if rec is None:
+            rec = {"id": rid, "status": "failed", "attempts": attempts, "error": "max_retry", "ts": int(time.time())}
+        else:
+            rec["attempts"] = attempts
+        with state_lock:
+            state[rid] = rec
+            with open(STATE_FILE, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            with _lock:
+                if rec["status"] == "done":
+                    _counters["done"] += 1
+                    _session_done[0] += 1
+                    _counters["files"] += len(rec.get("files") or [])
+                elif rec["status"] == "gone":
+                    _counters["gone"] += 1
+                else:
+                    _counters["failed"] += 1
+                done_now = _counters["done"] + _counters["gone"] + _counters["failed"]
+        return rec, done_now
+
+    def log_and_progress(wid, rec, done_now, s):
+        if rec["status"] == "done":
+            log("[w%d] OK id=%s files=%d bytes=%d 进度=%d/%d" % (
+                wid, rec["id"], len(rec.get("files") or []), rec.get("bytes") or 0,
+                done_now, _counters["total"]))
+        elif rec["status"] == "gone":
+            log("[w%d] 失效 id=%s %s" % (wid, rec["id"], rec.get("error", "")))
+        if done_now % 10 == 0:
+            write_progress()
+            persist_cookie(s)
 
     def worker(wid):
         time.sleep(wid * 0.8)
         s = make_session()
         while not _auth_bad.is_set():
-            try:
-                it = q.get_nowait()
-            except queue.Empty:
+            task_type, it = next_task()
+            if it is None:
                 return
             rid = str(it["id"])
             attempts = 0
@@ -685,50 +759,81 @@ def main():
             if prev and prev.get("status") == "failed" and not args.retry_failed:
                 attempts = int(prev.get("attempts") or 1)
             rec = None
-            while attempts < args.max_retries and not _auth_bad.is_set():
-                attempts += 1
+
+            if task_type == "large":
                 try:
-                    rec = process_share(s, rid, it.get("title", ""), it["url"], target_fid, args.dest)
-                    break
-                except AuthError as e:
-                    log("认证失效，停止: %s" % e)
-                    _auth_bad.set()
-                    rec = None
-                    break
-                except Exception as e:
-                    log("[w%d] id=%s 第%d次失败: %s" % (wid, rid, attempts, str(e)[:200]))
-                    rec = None
-                    time.sleep(1.5 * attempts)
-            if rec is None:
-                if _auth_bad.is_set():
-                    q.put(it)
+                    while attempts < args.max_retries and not _auth_bad.is_set():
+                        attempts += 1
+                        try:
+                            rec = process_share(s, rid, it.get("title", ""), it["url"], target_fid, args.dest)
+                            break
+                        except AuthError as e:
+                            log("认证失效，停止: %s" % e)
+                            _auth_bad.set()
+                            rec = None
+                            break
+                        except Exception as e:
+                            log("[w%d] id=%s 第%d次失败: %s" % (wid, rid, attempts, str(e)[:200]))
+                            rec = None
+                            time.sleep(1.5 * attempts)
+                    if rec is None and _auth_bad.is_set():
+                        with work_cond:
+                            large_q.appendleft(it)
+                            work_cond.notify_all()
+                        return
+                    rec, done_now = save_record(rid, rec, attempts)
+                    log_and_progress(wid, rec, done_now, s)
+                finally:
+                    with work_cond:
+                        sched["active_large"] -= 1
+                        work_cond.notify_all()
+                continue
+
+            # task_type == "pending": 先判断大小，小文件直接下；大文件转入 large_q 排队
+            pending_released = False
+            try:
+                while attempts < args.max_retries and not _auth_bad.is_set():
+                    attempts += 1
+                    try:
+                        prep = prepare_share(s, rid, it["url"])
+                        if isinstance(prep, dict):
+                            rec = prep
+                            break
+                        pwd_id, stoken, files = prep
+                        total_size = sum(int(f.get("size") or 0) for f in files)
+                        if large_threshold > 0 and total_size >= large_threshold:
+                            with work_cond:
+                                sched["pending_inflight"] -= 1
+                                pending_released = True
+                                large_q.append(it)
+                                work_cond.notify_all()
+                            rec = "deferred"
+                            break
+                        rec = download_share(s, rid, pwd_id, stoken, files, target_fid, args.dest)
+                        break
+                    except AuthError as e:
+                        log("认证失效，停止: %s" % e)
+                        _auth_bad.set()
+                        rec = None
+                        break
+                    except Exception as e:
+                        log("[w%d] id=%s 第%d次失败: %s" % (wid, rid, attempts, str(e)[:200]))
+                        rec = None
+                        time.sleep(1.5 * attempts)
+                if rec == "deferred":
+                    continue
+                if rec is None and _auth_bad.is_set():
+                    with work_cond:
+                        pending_q.appendleft(it)
+                        work_cond.notify_all()
                     return
-                rec = {"id": rid, "status": "failed", "attempts": attempts, "error": "max_retry", "ts": int(time.time())}
-            else:
-                rec["attempts"] = attempts
-            with state_lock:
-                state[rid] = rec
-                with open(STATE_FILE, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                with _lock:
-                    if rec["status"] == "done":
-                        _counters["done"] += 1
-                        _session_done[0] += 1
-                        _counters["files"] += len(rec.get("files") or [])
-                    elif rec["status"] == "gone":
-                        _counters["gone"] += 1
-                    else:
-                        _counters["failed"] += 1
-                    done_now = _counters["done"] + _counters["gone"] + _counters["failed"]
-            if rec["status"] == "done":
-                log("[w%d] OK id=%s files=%d bytes=%d 进度=%d/%d" % (
-                    wid, rid, len(rec.get("files") or []), rec.get("bytes") or 0,
-                    done_now, _counters["total"]))
-            elif rec["status"] == "gone":
-                log("[w%d] 失效 id=%s %s" % (wid, rid, rec.get("error", "")))
-            if done_now % 10 == 0:
-                write_progress()
-                persist_cookie(s)
+                rec, done_now = save_record(rid, rec, attempts)
+                log_and_progress(wid, rec, done_now, s)
+            finally:
+                if not pending_released:
+                    with work_cond:
+                        sched["pending_inflight"] -= 1
+                        work_cond.notify_all()
 
     def reporter():
         while not _auth_bad.is_set() and not all(t is None for t in threads):

@@ -435,12 +435,14 @@ def run_downloader(ids, workers, on_ok=None):
         "--mode", "direct",
         "--retry-failed",
         "--progress-file", DOWNLOAD_PROGRESS,
+        "--log-file", DOWNLOAD_LOG,
     ]
     log("[download] 开始下载 %d 条新音乐/待重试音乐 (workers=%d)" % (len(ids), workers))
     os.makedirs(LOG_DIR, exist_ok=True)
     ok_re = re.compile(r"\[w\d+\] OK id=(\d+) files=(\d+) bytes=(\d+)")
     retry_re = re.compile(r"\[w\d+\] id=(\d+) 第(\d+)次失败: (.*)")
     gone_re = re.compile(r"\[w\d+\] 失效 id=(\d+) (.*)")
+    ts_re = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] ")
     live_done = set()
     ok_logged = set()
     ok_count = [0]
@@ -467,9 +469,11 @@ def run_downloader(ids, workers, on_ok=None):
                     line = p.stdout.readline()
                     if not line:
                         break
-                    out.write(line)
-                    out.flush()
                     s = line.strip()
+                    if not ts_re.match(s):
+                        # 子进程自己的 log() 已直接写入 DOWNLOAD_LOG；仅补充非日志行（如 traceback）
+                        out.write(line)
+                        out.flush()
                     m = ok_re.search(s)
                     if m:
                         rid, files, nbytes = m.group(1), int(m.group(2)), int(m.group(3))
