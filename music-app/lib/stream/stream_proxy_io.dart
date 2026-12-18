@@ -135,6 +135,9 @@ class IoStreamProxy implements StreamProxy {
         } catch (_) {
           // 本地缓存路径异常时直接结束本次请求，避免响应被重复写入
           try {
+            response.statusCode = HttpStatus.internalServerError;
+          } catch (_) {}
+          try {
             await response.close();
           } catch (_) {}
           return;
@@ -241,6 +244,9 @@ class IoStreamProxy implements StreamProxy {
         } catch (_) {}
       }
     } catch (_) {
+      try {
+        response.statusCode = HttpStatus.internalServerError;
+      } catch (_) {}
       try {
         await response.close();
       } catch (_) {}

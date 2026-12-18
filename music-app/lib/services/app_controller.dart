@@ -128,7 +128,9 @@ class AppController extends ChangeNotifier {
       if (_disposed || api != client) return; // 会话已切换/退出，忽略旧校验结果
       await _prefs?.remove('token');
       if (_disposed || api != client) return;
-      _disposeSession();
+      powerampKeepAlive = false;
+      await setStreamKeepAliveEnabled(false);
+      await _disposeSession();
       _notify();
     } catch (_) {
       // 服务器暂时不可达时保留本地登录态，进入首页后自动重连
@@ -157,12 +159,12 @@ class AppController extends ChangeNotifier {
   Future<void> logout() async {
     await _prefs?.remove('token');
     await setStreamKeepAliveEnabled(false);
-    _disposeSession();
+    await _disposeSession();
     _notify();
   }
 
   Future<void> _activate(ApiClient client, String user) async {
-    _disposeSession();
+    await _disposeSession();
     api = client;
     username = user;
     serverUrl = client.baseUrl;
@@ -208,10 +210,13 @@ class AppController extends ChangeNotifier {
     _bluetoothCoordinator = bluetoothCoordinator;
     unawaited(bluetoothCoordinator.start());
     unawaited(manager.connect());
-    // 流代理就绪后：恢复后台保活并静默刷新播放列表（流代理端口每次启动会变）
+    // 流代理就绪后：恢复后台保活；先本地秒级改写已有播放列表端口，
+    // 再静默刷新播放列表（流代理端口每次启动可能变化）。
     unawaited(proxyReady.then((_) async {
       if (api != client) return;
       await _syncPowerampKeepAlive();
+      if (api != client) return;
+      await patchPowerampPlaylistBaseIfNeeded();
       if (api != client) return;
       await refreshPowerampPlaylistIfEnabled();
     }, onError: (Object _) {}));
@@ -225,8 +230,23 @@ class AppController extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<bool> isPowerampPlaylistEnabled() async =>
-      _prefs?.getBool('poweramp_playlist_enabled') ?? false;
+  Future<bool> isPowerampPlaylistEnabled() async {
+    final stored = _prefs?.getBool('poweramp_playlist_enabled');
+    if (stored != null) return stored;
+    // 兼容 pref 丢失/升级场景：磁盘上已有播放列表时视为已启用。
+    final cache = audioCache;
+    if (cache == null) return false;
+    try {
+      await cache.ensureInitialized();
+      final stats = cache.stats;
+      if (!stats.supported || !stats.external || stats.rootPath.isEmpty) {
+        return false;
+      }
+      return await powerampPlaylistFileExists(rootPath: stats.rootPath);
+    } catch (_) {
+      return false;
+    }
+  }
 
   Future<void> _setPowerampPlaylistEnabled(bool value) async {
     try {
@@ -316,13 +336,17 @@ class AppController extends ChangeNotifier {
         '请先授予「所有文件访问」权限，将缓存目录切换到 内部存储/Music/yue',
       );
     }
-    final base = streamProxy.baseUrl;
-    if (base.isEmpty) {
-      throw const PowerampPlaylistException('流代理尚未就绪，请稍后重试');
-    }
     final tracks = await client.allTracks();
     if (tracks.isEmpty) {
       throw const PowerampPlaylistException('曲库为空，未生成播放列表');
+    }
+    // 拉取全库期间会话或流代理可能已切换：重新取当前 baseUrl，避免把旧端口写回。
+    if (api != client || proxy != streamProxy) {
+      throw const PowerampPlaylistException('登录会话已切换，已取消本次导出');
+    }
+    final base = streamProxy.baseUrl;
+    if (base.isEmpty) {
+      throw const PowerampPlaylistException('流代理尚未就绪，请稍后重试');
     }
     final content = buildPowerampPlaylist(tracks, base);
     final result = await writePowerampPlaylist(
@@ -356,12 +380,61 @@ class AppController extends ChangeNotifier {
     }
     _lastPowerampRefreshAttempt = now;
     try {
+      // 先快速把旧端口改为当前端口（纯本地，不依赖网络），再拉全库完整刷新。
+      await patchPowerampPlaylistBaseIfNeeded();
       await exportPowerampPlaylist();
     } catch (_) {
       // 失败不占用节流窗口，下次回到前台或启动时重试。
       if (_lastPowerampRefreshAttempt == now) {
         _lastPowerampRefreshAttempt = null;
       }
+    }
+  }
+
+  /// 快速本地校正：把已有播放列表中的本机流代理端口改写为当前端口。
+  ///
+  /// 不请求服务端，秒级完成；即使全库刷新耗时或失败，Poweramp 也能立即继续播放。
+  Future<bool> patchPowerampPlaylistBaseIfNeeded() async {
+    final epoch = _powerampEpoch;
+    final streamProxy = proxy;
+    final cache = audioCache;
+    if (streamProxy == null || cache == null) return false;
+    try {
+      await ensureProxyReady();
+      if (epoch != _powerampEpoch || proxy != streamProxy) return false;
+      await cache.ensureInitialized();
+      final stats = cache.stats;
+      if (!stats.supported || !stats.external || stats.rootPath.isEmpty) {
+        return false;
+      }
+      final base = streamProxy.baseUrl;
+      if (base.isEmpty) return false;
+      final content = await readPowerampPlaylist(
+        cache: cache,
+        rootPath: stats.rootPath,
+      );
+      if (content == null || content.isEmpty) return false;
+      // 磁盘上已有播放列表：视为播放列表功能已启用（兼容 pref 丢失的升级场景）。
+      if (_prefs?.getBool('poweramp_playlist_enabled') != true) {
+        await _setPowerampPlaylistEnabled(true);
+      }
+      final rewritten = rewritePowerampPlaylistBase(content, base);
+      if (rewritten == null) return false;
+      if (epoch != _powerampEpoch || proxy != streamProxy) return false;
+      await writePowerampPlaylist(
+        cache: cache,
+        rootPath: stats.rootPath,
+        content: rewritten,
+        trackCount: countPowerampPlaylistTracks(rewritten),
+      );
+      if (epoch == _powerampEpoch) {
+        powerampPlaylistError = null;
+        powerampPlaylistUpdatedAt = DateTime.now().millisecondsSinceEpoch;
+        _notify();
+      }
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 
@@ -425,7 +498,7 @@ class AppController extends ChangeNotifier {
     _notify();
   }
 
-  void _disposeSession() {
+  Future<void> _disposeSession() async {
     _powerampEpoch++;
     _powerampExport = null;
     powerampPlaylistError = null;
@@ -457,7 +530,10 @@ class AppController extends ChangeNotifier {
     proxy = null;
     _proxyReady = null;
     if (oldProxy != null) {
-      unawaited(oldProxy.stop().catchError((Object _) {}));
+      // 必须等旧监听真正关闭，否则新代理绑定固定端口会撞上旧套接字导致端口漂移。
+      try {
+        await oldProxy.stop();
+      } catch (_) {}
     }
 
     final oldApi = api;
@@ -472,7 +548,7 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    _disposeSession();
+    unawaited(_disposeSession());
     _update?.dispose();
     _update = null;
     playbackHistory?.dispose();

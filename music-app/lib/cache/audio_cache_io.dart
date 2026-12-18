@@ -913,7 +913,14 @@ class IoAudioCache extends AudioCache {
   /// 所有可能在写响应头之前失败的步骤都会返回 false，交由上层走隧道；
   /// 一旦开始写响应，异常都在内部消化并返回 true。
   Future<bool> tryServe(HttpRequest request, String trackId) async {
-    await _readyCompleter.future;
+    // 缓存索引尚在异步初始化时最多等一小段时间，避免请求无限挂起拖死播放器。
+    if (!_readyCompleter.isCompleted) {
+      try {
+        await _readyCompleter.future.timeout(const Duration(seconds: 10));
+      } catch (_) {
+        return false;
+      }
+    }
     if (!_supported) return false;
     final entry = _entries[trackId];
     if (entry == null) return false;

@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:music_app/cache/audio_cache_io.dart';
 import 'package:music_app/models/models.dart';
 import 'package:music_app/services/poweramp_playlist.dart';
+import 'package:music_app/services/poweramp_playlist_writer_io.dart';
 import 'package:music_app/stream/stream_proxy_io.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -36,6 +37,57 @@ void main() {
       'http://127.0.0.1:45678/stream/1468a17e9ddbe22b.flac\n'
       '#EXTINF:-1,Say Hello\n'
       'http://127.0.0.1:45678/stream/abc.mp3\n',
+    );
+  });
+
+  test('已有播放列表端口快速改写为新端口', () {
+    const content = '#EXTM3U\n'
+        '#PLAYLIST:本地曲库\n'
+        '#EXTINF:245,王峰 - 红唇\n'
+        'http://127.0.0.1:40647/stream/1468a17e9ddbe22b.flac\n'
+        '#EXTINF:-1,Say Hello\n'
+        'http://127.0.0.1:40647/stream/abc.mp3\n';
+    expect(powerampPlaylistBaseOf(content), 'http://127.0.0.1:40647');
+    expect(countPowerampPlaylistTracks(content), 2);
+    final rewritten = rewritePowerampPlaylistBase(
+      content,
+      'http://127.0.0.1:43871/',
+    );
+    expect(rewritten, isNotNull);
+    expect(
+      rewritten,
+      '#EXTM3U\n'
+      '#PLAYLIST:本地曲库\n'
+      '#EXTINF:245,王峰 - 红唇\n'
+      'http://127.0.0.1:43871/stream/1468a17e9ddbe22b.flac\n'
+      '#EXTINF:-1,Say Hello\n'
+      'http://127.0.0.1:43871/stream/abc.mp3\n',
+    );
+    // 端口一致时无需改写
+    expect(rewritePowerampPlaylistBase(content, 'http://127.0.0.1:40647'), isNull);
+    // 不含本机流地址时不处理
+    expect(rewritePowerampPlaylistBase('#EXTM3U\n', 'http://127.0.0.1:43871'), isNull);
+  });
+
+  test('读取/检测已导出的播放列表文件', () async {
+    final tmp = await Directory.systemTemp.createTemp('poweramp_writer_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final cache = IoAudioCache(directory: tmp);
+    expect(await powerampPlaylistFileExists(rootPath: tmp.path), isFalse);
+    expect(
+      await readPowerampPlaylist(cache: cache, rootPath: tmp.path),
+      isNull,
+    );
+    await File('${tmp.path}/$powerampPlaylistFileName')
+        .writeAsString('#EXTM3U\nhttp://127.0.0.1:40647/stream/abc.mp3\n');
+    expect(await powerampPlaylistFileExists(rootPath: tmp.path), isTrue);
+    expect(
+      await readPowerampPlaylist(cache: cache, rootPath: tmp.path),
+      contains('http://127.0.0.1:40647/stream/abc.mp3'),
     );
   });
 
