@@ -130,6 +130,58 @@ void main() {
     expect(queue.current?.id, 't4');
   });
 
+  test('bindTracks 保留仍在列表中的当前曲目并重洗', () {
+    final queue = PlaybackQueue(mode: PlaybackMode.shuffle, random: Random(13));
+    queue.setQueue(_tracks(4), 1);
+    final next = _tracks(20);
+
+    expect(queue.bindTracks(next, keepTrackId: 't1'), isTrue);
+    expect(queue.length, 20);
+    expect(queue.current?.id, 't1');
+    expect(queue.currentIndex, 1);
+    expect(queue.order.length, 20);
+    expect(queue.order.toSet().length, 20);
+    expect(queue.order.first, 1);
+    expect(queue.cursor, 0);
+  });
+
+  test('bindTracks 当前曲目不在新列表时按模式选曲', () {
+    final favorites = <Track>[
+      Track(id: 'f0', title: 'Fav 0', artist: 'A', ext: 'mp3'),
+      Track(id: 'f1', title: 'Fav 1', artist: 'A', ext: 'mp3'),
+      Track(id: 'f2', title: 'Fav 2', artist: 'A', ext: 'mp3'),
+    ];
+
+    final shuffle =
+        PlaybackQueue(mode: PlaybackMode.shuffle, random: Random(17));
+    shuffle.setQueue(_tracks(4), 2);
+    expect(shuffle.bindTracks(favorites, keepTrackId: 't2'), isFalse);
+    expect(shuffle.length, 3);
+    expect(shuffle.tracks.map((t) => t.id).toSet(), {'f0', 'f1', 'f2'});
+    expect(shuffle.order.toSet().length, 3);
+    expect(shuffle.order.first, shuffle.currentIndex);
+    expect(shuffle.cursor, 0);
+    expect(
+      favorites.map((t) => t.id),
+      contains(shuffle.current?.id),
+    );
+
+    final sequential = PlaybackQueue();
+    sequential.setQueue(_tracks(4), 2);
+    expect(sequential.bindTracks(favorites, keepTrackId: 't2'), isFalse);
+    expect(sequential.current?.id, 'f0');
+    expect(sequential.order, [0, 1, 2]);
+    expect(sequential.cursor, 0);
+  });
+
+  test('bindTracks 空列表会清空队列', () {
+    final queue = PlaybackQueue(mode: PlaybackMode.shuffle);
+    queue.setQueue(_tracks(3), 1);
+    expect(queue.bindTracks(const <Track>[], keepTrackId: 't1'), isFalse);
+    expect(queue.isEmpty, isTrue);
+    expect(queue.current, isNull);
+  });
+
   test('restore 校验随机顺序并同步 cursor', () {
     final queue = PlaybackQueue(random: Random(9));
     queue.restore(

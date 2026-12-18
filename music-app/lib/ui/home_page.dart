@@ -19,6 +19,7 @@ import 'filter_sheet.dart';
 import 'history_page.dart';
 import 'player_bar.dart';
 import 'profile_drawer.dart';
+import 'route_observer.dart';
 import 'tag_editor_sheet.dart';
 import 'theme.dart';
 import 'update_sheet.dart';
@@ -32,7 +33,8 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+class _HomePageState extends State<HomePage>
+    with WidgetsBindingObserver, RouteAware {
   final TextEditingController _searchCtrl = TextEditingController();
   final ScrollController _scrollCtrl = ScrollController();
   final GlobalKey<RefreshIndicatorState> _refreshKey =
@@ -56,7 +58,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _loadedSource = '';
   Map<String, dynamic> _loadedQuery = const <String, dynamic>{};
   PlaybackMode? _lastPlayerMode;
+  ModalRoute<dynamic>? _homeRoute;
   final ShuffleQueueLoader _shuffleQueueLoader = ShuffleQueueLoader();
+
+  bool get _isHomeRouteCurrent => _homeRoute?.isCurrent ?? true;
   bool _selecting = false;
   final Set<String> _selectedIds = <String>{};
   bool _showScrollTop = false;
@@ -104,7 +109,27 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of<dynamic>(context);
+    if (route == null || identical(route, _homeRoute)) return;
+    if (_homeRoute != null) appRouteObserver.unsubscribe(this);
+    _homeRoute = route;
+    appRouteObserver.subscribe(this, route);
+  }
+
+  @override
+  void didPopNext() {
+    // 从歌词/每日推荐/播放记录等页面返回首页时，确保随机队列与当前列表对齐。
+    _syncShuffleQueueWithList();
+  }
+
+  @override
   void dispose() {
+    if (_homeRoute != null) {
+      appRouteObserver.unsubscribe(this);
+      _homeRoute = null;
+    }
     _debounce?.cancel();
     widget.controller.removeListener(_onExternalChange);
     widget.controller.connection?.removeListener(_onExternalChange);
@@ -188,11 +213,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final modeChanged = _lastPlayerMode != mode;
     _lastPlayerMode = mode;
     if (modeChanged && mode == PlaybackMode.shuffle) {
-      _ensureFullShuffleQueue(
-        source: _loadedSource,
-        query: _loadedQuery,
-        expectedTotal: _total,
-      );
+      _syncShuffleQueueWithList();
     }
     final key = '${player.current?.id}:${player.playing}';
     if (key != _lastPlayerKey) {
@@ -221,19 +242,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       unawaited(connection.connect());
     }
     await Future.wait([_loadTracks(reset: true), _loadFacets()]);
-    if (!mounted) return;
-    final player = widget.controller.player;
-    if (player != null &&
-        player.mode == PlaybackMode.shuffle &&
-        _total > _tracks.length) {
-      // 恢复快照后随机队列只保留了当前曲目附近的一段窗口，启动后补全为
-      // 当前筛选条件下的全量曲目。
-      _ensureFullShuffleQueue(
-        source: _loadedSource,
-        query: _loadedQuery,
-        expectedTotal: _total,
-      );
-    }
   }
 
   /// 打开 App 时检测通知是否被系统允许，未允许则跳转系统通知设置页让用户点允许。
@@ -331,6 +339,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (reset) {
         WidgetsBinding.instance
             .addPostFrameCallback((_) => _syncScrollTopButton());
+        _syncShuffleQueueWithList();
       }
     } catch (e) {
       if (!mounted || seq != _requestSeq) return;
@@ -452,13 +461,35 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       }
     }
     unawaited(player.playFrom(_tracks, index, source: source));
-    if (player.mode == PlaybackMode.shuffle && _total > _tracks.length) {
-      _ensureFullShuffleQueue(
-        source: source,
-        query: _loadedQuery,
-        expectedTotal: _total,
-      );
+    _syncShuffleQueueWithList();
+  }
+
+  /// 随机播放时确保播放队列跟随首页当前筛选/收藏列表。
+  ///
+  /// 队列来源与当前列表不一致时先绑定到当前列表（当前曲目仍在列表中则
+  /// 保留，否则随机选一首），再异步补全为当前筛选条件下的全量曲目。
+  void _syncShuffleQueueWithList() {
+    final player = widget.controller.player;
+    final api = widget.controller.api;
+    if (player == null || api == null) return;
+    if (player.mode != PlaybackMode.shuffle) return;
+    if (!_isHomeRouteCurrent) return;
+    // 还没有任何播放内容时不预选曲目，等用户点歌或起播后再同步队列。
+    if (player.current == null) return;
+    final source = _loadedSource;
+    if (source.isEmpty || _tracks.isEmpty) return;
+    final legacyAdopt = player.queueSource == null &&
+        !player.queueSourceTracked &&
+        player.queueLength > 0;
+    if (player.queueSource != source && !legacyAdopt) {
+      player.bindQueue(_tracks, source: source);
     }
+    _ensureFullShuffleQueue(
+      source: source,
+      query: _loadedQuery,
+      expectedTotal: _total,
+      adopt: legacyAdopt,
+    );
   }
 
   /// 随机播放时把队列从已加载的首屏分页扩展为当前筛选条件下的全量曲目，
@@ -467,28 +498,32 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     required String source,
     required Map<String, dynamic> query,
     required int expectedTotal,
+    bool adopt = false,
   }) {
     final player = widget.controller.player;
     final api = widget.controller.api;
     if (player == null || api == null || source.isEmpty) return;
     if (source != _loadedSource) return;
-    final legacyAdopt = player.queueSource == null &&
+    final canAdopt = adopt &&
+        player.queueSource == null &&
         !player.queueSourceTracked &&
         player.queueLength > 0;
-    if (player.queueSource != source && !legacyAdopt) return;
+    if (player.queueSource != source && !canAdopt) return;
     if (expectedTotal > 0 && player.queueLength >= expectedTotal) return;
     unawaited(_shuffleQueueLoader.expand(
       target: player,
       source: source,
       expectedTotal: expectedTotal,
-      adopt: legacyAdopt,
+      adopt: canAdopt,
       fetchPage: (limit, offset) =>
           api.tracks(filterQuery: query, limit: limit, offset: offset),
       isCurrent: () =>
           mounted &&
           identical(widget.controller.player, player) &&
           identical(widget.controller.api, api) &&
-          _loadedSource == source,
+          _loadedSource == source &&
+          player.mode == PlaybackMode.shuffle &&
+          _isHomeRouteCurrent,
     ));
   }
 

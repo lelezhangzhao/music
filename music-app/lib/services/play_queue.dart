@@ -129,6 +129,28 @@ class PlaybackQueue {
     return true;
   }
 
+  /// 用新曲目列表替换当前队列。
+  ///
+  /// 若 [keepTrackId] 仍在 [tracks] 中，保留该曲目为当前曲目（随机模式下以
+  /// 该曲目为首重新洗牌）并返回 true；否则按模式重新选择当前曲目（随机模式
+  /// 随机选一首，其余模式取第一首）并返回 false。
+  bool bindTracks(List<Track> tracks, {String? keepTrackId}) {
+    if (tracks.isEmpty) {
+      clear();
+      return false;
+    }
+    if (keepTrackId != null &&
+        keepTrackId.isNotEmpty &&
+        replaceTracks(tracks, keepTrackId)) {
+      return true;
+    }
+    final startIndex = _mode == PlaybackMode.shuffle
+        ? _random.nextInt(tracks.length)
+        : 0;
+    setQueue(tracks, startIndex);
+    return false;
+  }
+
   /// 从当前快照恢复（用于重启后恢复上次队列）。
   void restore({
     required List<Track> tracks,

@@ -275,6 +275,55 @@ class PlayerController extends ChangeNotifier
     return true;
   }
 
+  /// 把播放队列切换为 [tracks]，来源记为 [source]。
+  ///
+  /// 当前曲目仍在 [tracks] 中时保留当前曲目与播放进度（随机模式下以当前
+  /// 曲目为首重洗），不打断播放；否则从列表中选一首作为当前曲目（随机模式
+  /// 随机选），原在播放/加载则继续起播，原为暂停则只切换队列不自动起播。
+  bool bindQueue(List<Track> tracks, {String? source}) {
+    if (_disposed || tracks.isEmpty) return false;
+    final currentId = current?.id ?? '';
+    final kept = _queue.bindTracks(tracks, keepTrackId: currentId);
+    _queueSource = source;
+    _queueSourceTracked = true;
+    if (kept) {
+      current = _queue.current;
+      _schedulePersist();
+      notifyListeners();
+      return true;
+    }
+    if (playing || loading) {
+      ended = false;
+      unawaited(_startCurrent());
+      return true;
+    }
+    _playSequence++;
+    if (_sourceReady) {
+      unawaited(_player.stop().catchError((Object _) {}));
+    }
+    current = _queue.current;
+    position = Duration.zero;
+    duration = current != null && current!.duration > 0
+        ? Duration(milliseconds: (current!.duration * 1000).round())
+        : Duration.zero;
+    _sourceReady = false;
+    playing = false;
+    loading = false;
+    error = null;
+    ended = false;
+    _pausing = false;
+    _interruptedForResume = false;
+    _focusDucked = false;
+    _lastStartedTrackId = null;
+    _lastPositionChangeAtMs = DateTime.now().millisecondsSinceEpoch;
+    _fader.reset(0);
+    cache?.setNowPlaying(current?.id);
+    cache?.setPlaybackActive(false);
+    _schedulePersist();
+    notifyListeners();
+    return true;
+  }
+
   Future<void> toggle() async {
     if (current == null || _pausing) return;
     if (playing) {

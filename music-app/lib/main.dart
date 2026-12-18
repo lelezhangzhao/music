@@ -7,6 +7,7 @@ import 'services/media/media_session.dart';
 import 'services/widget_sync.dart';
 import 'ui/home_page.dart';
 import 'ui/login_page.dart';
+import 'ui/route_observer.dart';
 import 'ui/theme.dart';
 import 'ui/update_prompt_host.dart';
 
@@ -40,6 +41,7 @@ class MusicApp extends StatelessWidget {
       title: '本地曲库',
       debugShowCheckedModeBanner: false,
       theme: buildAppTheme(),
+      navigatorObservers: [appRouteObserver],
       home: UpdatePromptHost(
         controller: controller,
         child: AnimatedBuilder(
