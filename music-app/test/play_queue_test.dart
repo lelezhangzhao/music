@@ -110,6 +110,26 @@ void main() {
     expect(queue.currentIndex, shuffledCurrent);
   });
 
+  test('replaceTracks 用完整列表替换队列并保持当前曲目随机顺序', () {
+    final queue = PlaybackQueue(mode: PlaybackMode.shuffle, random: Random(11));
+    queue.setQueue(_tracks(6), 4);
+    final full = _tracks(50);
+
+    expect(queue.replaceTracks(full, 't4'), isTrue);
+    expect(queue.length, 50);
+    expect(queue.current?.id, 't4');
+    expect(queue.currentIndex, 4);
+    expect(queue.cursor, 0);
+    expect(queue.order.length, 50);
+    expect(queue.order.toSet().length, 50);
+    expect(queue.order.first, 4);
+
+    // 曲目不在新列表中时保持失败且不改动原队列。
+    expect(queue.replaceTracks(full, 'missing'), isFalse);
+    expect(queue.length, 50);
+    expect(queue.current?.id, 't4');
+  });
+
   test('restore 校验随机顺序并同步 cursor', () {
     final queue = PlaybackQueue(random: Random(9));
     queue.restore(

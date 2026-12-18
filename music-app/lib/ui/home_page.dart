@@ -10,7 +10,9 @@ import '../services/app_controller.dart';
 import '../services/connection_manager.dart';
 import '../services/notification_permission.dart';
 import '../services/p2p_connection.dart';
+import '../services/play_queue.dart';
 import '../services/player_controller.dart';
+import '../services/shuffle_queue.dart';
 import 'cache_sheet.dart';
 import 'daily_recommend_page.dart';
 import 'filter_sheet.dart';
@@ -51,6 +53,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String? _listError;
   int _requestSeq = 0;
   String _lastPlayerKey = '';
+  String _loadedSource = '';
+  Map<String, dynamic> _loadedQuery = const <String, dynamic>{};
+  PlaybackMode? _lastPlayerMode;
+  final ShuffleQueueLoader _shuffleQueueLoader = ShuffleQueueLoader();
   bool _selecting = false;
   final Set<String> _selectedIds = <String>{};
   bool _showScrollTop = false;
@@ -66,6 +72,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     controller.addListener(_onExternalChange);
     controller.connection?.addListener(_onExternalChange);
     controller.player?.addListener(_onPlayerChange);
+    _lastPlayerMode = controller.player?.mode;
     controller.update?.addListener(_onUpdateChange);
     WidgetsBinding.instance.addObserver(this);
     _bindAudioCache();
@@ -177,6 +184,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void _onPlayerChange() {
     final player = widget.controller.player;
     if (player == null) return;
+    final mode = player.mode;
+    final modeChanged = _lastPlayerMode != mode;
+    _lastPlayerMode = mode;
+    if (modeChanged && mode == PlaybackMode.shuffle) {
+      _ensureFullShuffleQueue(
+        source: _loadedSource,
+        query: _loadedQuery,
+        expectedTotal: _total,
+      );
+    }
     final key = '${player.current?.id}:${player.playing}';
     if (key != _lastPlayerKey) {
       _lastPlayerKey = key;
@@ -204,6 +221,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       unawaited(connection.connect());
     }
     await Future.wait([_loadTracks(reset: true), _loadFacets()]);
+    if (!mounted) return;
+    final player = widget.controller.player;
+    if (player != null &&
+        player.mode == PlaybackMode.shuffle &&
+        _total > _tracks.length) {
+      // 恢复快照后随机队列只保留了当前曲目附近的一段窗口，启动后补全为
+      // 当前筛选条件下的全量曲目。
+      _ensureFullShuffleQueue(
+        source: _loadedSource,
+        query: _loadedQuery,
+        expectedTotal: _total,
+      );
+    }
   }
 
   /// 打开 App 时检测通知是否被系统允许，未允许则跳转系统通知设置页让用户点允许。
@@ -241,13 +271,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  Map<String, dynamic> _currentFilterQuery() => _filter.toQuery(
+        favoriteIds: _filter.favoritesOnly
+            ? (widget.controller.favorites.keys.toList()..sort())
+            : null,
+      );
+
   Future<void> _loadTracks({required bool reset}) async {
     final api = widget.controller.api;
     if (api == null) return;
     if (!reset && (_loadingMore || _tracks.length >= _total)) return;
+    final query = _currentFilterQuery();
+    final source = filterQueueSource(query);
     if (_filter.favoritesOnly && widget.controller.favorites.isEmpty) {
       _requestSeq++;
       setState(() {
+        _loadedSource = source;
+        _loadedQuery = query;
         _tracks = <Track>[];
         _total = 0;
         _loading = false;
@@ -270,11 +310,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     });
     try {
       final page = await api.tracks(
-        filterQuery: _filter.toQuery(
-          favoriteIds: _filter.favoritesOnly
-              ? widget.controller.favorites.keys.toList()
-              : null,
-        ),
+        filterQuery: query,
         limit: _pageSize,
         offset: reset ? 0 : _tracks.length,
       );
@@ -282,6 +318,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       setState(() {
         if (reset) {
           _tracks = page.tracks;
+          _loadedSource = source;
+          _loadedQuery = query;
         } else {
           _tracks = [..._tracks, ...page.tracks];
         }
@@ -399,7 +437,59 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void _playTrack(Track track) {
     final index = _tracks.indexWhere((t) => t.id == track.id);
     if (index < 0) return;
-    widget.controller.player?.playFrom(_tracks, index);
+    final player = widget.controller.player;
+    if (player == null) return;
+    final source = _loadedSource;
+    if (source.isNotEmpty &&
+        player.queueSource == source &&
+        (_total <= 0 || player.queueLength >= _total)) {
+      // 队列已经是当前筛选结果的全量曲目：直接复用，避免重复拉取。
+      final queue = player.queue;
+      final fullIndex = queue.indexWhere((t) => t.id == track.id);
+      if (fullIndex >= 0) {
+        unawaited(player.playFrom(queue, fullIndex, source: source));
+        return;
+      }
+    }
+    unawaited(player.playFrom(_tracks, index, source: source));
+    if (player.mode == PlaybackMode.shuffle && _total > _tracks.length) {
+      _ensureFullShuffleQueue(
+        source: source,
+        query: _loadedQuery,
+        expectedTotal: _total,
+      );
+    }
+  }
+
+  /// 随机播放时把队列从已加载的首屏分页扩展为当前筛选条件下的全量曲目，
+  /// 避免随机播放只在前几十首里洗牌、反复命中同一批歌曲。
+  void _ensureFullShuffleQueue({
+    required String source,
+    required Map<String, dynamic> query,
+    required int expectedTotal,
+  }) {
+    final player = widget.controller.player;
+    final api = widget.controller.api;
+    if (player == null || api == null || source.isEmpty) return;
+    if (source != _loadedSource) return;
+    final legacyAdopt = player.queueSource == null &&
+        !player.queueSourceTracked &&
+        player.queueLength > 0;
+    if (player.queueSource != source && !legacyAdopt) return;
+    if (expectedTotal > 0 && player.queueLength >= expectedTotal) return;
+    unawaited(_shuffleQueueLoader.expand(
+      target: player,
+      source: source,
+      expectedTotal: expectedTotal,
+      adopt: legacyAdopt,
+      fetchPage: (limit, offset) =>
+          api.tracks(filterQuery: query, limit: limit, offset: offset),
+      isCurrent: () =>
+          mounted &&
+          identical(widget.controller.player, player) &&
+          identical(widget.controller.api, api) &&
+          _loadedSource == source,
+    ));
   }
 
   Future<void> _toggleFavorite(Track track) async {

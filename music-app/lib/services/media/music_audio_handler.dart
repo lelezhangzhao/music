@@ -166,7 +166,7 @@ class MusicAudioHandler extends BaseAudioHandler
       player.error ?? '',
       duration.inMilliseconds,
       player.mode.name,
-      player.queue.length,
+      player.queueLength,
       player.queueIndex,
     ].join('|');
   }
@@ -296,7 +296,7 @@ class MusicAudioHandler extends BaseAudioHandler
     final tracks = player.queue;
     final realIndex = tracks.indexWhere((track) => track.id == trackId);
     if (realIndex < 0) return;
-    await player.playFrom(tracks, realIndex);
+    await player.playFrom(tracks, realIndex, source: player.queueSource);
     _publish(force: true);
   }
 

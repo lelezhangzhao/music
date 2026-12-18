@@ -421,3 +421,28 @@ func TestApplySyncCleansOrphanUserTags(t *testing.T) {
 		t.Fatalf("agent-2 user_tags count = %d, want 1 (untouched)", count)
 	}
 }
+
+func TestListDefaultSortPutsEmptyArtistLast(t *testing.T) {
+	s := newTestStore(t)
+	mustSync(t, s, "agent-1", true, []Track{
+		{ID: "empty1", Title: "01电音夜店嗨曲", Artist: "", Ext: "mp3"},
+		{ID: "empty2", Title: "02电音夜店嗨曲", Artist: "   ", Ext: "mp3"},
+		{ID: "b", Title: "B", Artist: "b歌手", Ext: "mp3"},
+		{ID: "a", Title: "A", Artist: "A歌手", Ext: "mp3"},
+	}, nil)
+
+	for _, sortKey := range []string{"", "default", "artist"} {
+		tracks, total, err := s.List("agent-1", Filter{UserID: "u1", Sort: sortKey, Limit: 10})
+		if err != nil {
+			t.Fatalf("list sort=%q: %v", sortKey, err)
+		}
+		if total != 4 {
+			t.Fatalf("sort=%q total = %d, want 4", sortKey, total)
+		}
+		got := []string{tracks[0].ID, tracks[1].ID, tracks[2].ID, tracks[3].ID}
+		want := []string{"a", "b", "empty1", "empty2"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("sort=%q order = %v, want %v", sortKey, got, want)
+		}
+	}
+}

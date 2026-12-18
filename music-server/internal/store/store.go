@@ -493,12 +493,16 @@ func buildWhere(agentID string, f Filter, exclude string) (string, []any) {
 	return strings.Join(conds, " AND "), args
 }
 
+// 按歌手排序时把无歌手（空 artist）的曲目统一放到最后，避免大量未标注
+// 歌手的电音/串烧等占满默认列表的第一页。
+const emptyArtistLastOrder = "(TRIM(COALESCE(t.artist, '')) = ''), t.artist COLLATE NOCASE, t.title COLLATE NOCASE, t.id"
+
 func orderClause(sortKey string) string {
 	switch strings.ToLower(strings.TrimSpace(sortKey)) {
 	case "title":
 		return "t.title COLLATE NOCASE, t.artist COLLATE NOCASE, t.id"
 	case "artist":
-		return "t.artist COLLATE NOCASE, t.title COLLATE NOCASE, t.id"
+		return emptyArtistLastOrder
 	case "recent":
 		return "t.mtime DESC, t.id"
 	case "size":
@@ -506,7 +510,7 @@ func orderClause(sortKey string) string {
 	case "format":
 		return "t.ext COLLATE NOCASE, t.artist COLLATE NOCASE, t.title COLLATE NOCASE, t.id"
 	default:
-		return "t.artist COLLATE NOCASE, t.title COLLATE NOCASE, t.id"
+		return emptyArtistLastOrder
 	}
 }
 

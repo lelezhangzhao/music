@@ -117,6 +117,18 @@ class PlaybackQueue {
     }
   }
 
+  /// 用完整曲目列表替换当前队列，并让 [trackId] 保持为当前曲目。
+  ///
+  /// 随机模式下会以该曲目为首重新洗牌；曲目不在 [tracks] 中时返回 false
+  /// 且不改动当前队列。
+  bool replaceTracks(List<Track> tracks, String trackId) {
+    if (tracks.isEmpty || trackId.isEmpty) return false;
+    final index = tracks.indexWhere((t) => t.id == trackId);
+    if (index < 0) return false;
+    setQueue(tracks, index);
+    return true;
+  }
+
   /// 从当前快照恢复（用于重启后恢复上次队列）。
   void restore({
     required List<Track> tracks,

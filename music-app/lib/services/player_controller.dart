@@ -16,11 +16,12 @@ import 'playback_fader.dart';
 import 'playback_history.dart';
 import 'playback_snapshot.dart';
 import 'playback_volume.dart';
+import 'shuffle_queue.dart';
 
 /// 播放队列与播放器状态管理。播放器访问的是流代理地址：
 /// 原生端为 `http://127.0.0.1:{port}/stream/{id}`，Web 端为 `/stream/{id}`。
 class PlayerController extends ChangeNotifier
-    implements BluetoothPlaybackTarget {
+    implements BluetoothPlaybackTarget, ShuffleQueueTarget {
   PlayerController({
     required this.connection,
     required this.proxy,
@@ -155,6 +156,7 @@ class PlayerController extends ChangeNotifier
   StreamSubscription<PlayerState>? _stateSub;
   StreamSubscription<AudioEvent>? _eventSub;
 
+  @override
   Track? current;
   Duration position = Duration.zero;
   Duration duration = Duration.zero;
@@ -177,10 +179,23 @@ class PlayerController extends ChangeNotifier
   bool _interruptedForResume = false;
   bool _focusDucked = false;
   String? _lastStartedTrackId;
+  String? _queueSource;
+  bool _queueSourceTracked = false;
 
   List<Track> get queue => _queue.tracks;
   int get queueIndex => _queue.currentIndex;
+  @override
+  int get queueLength => _queue.length;
   PlaybackMode get mode => _queue.mode;
+
+  /// 当前播放队列对应的数据来源标识（例如首页筛选条件），用于判断能否把
+  /// 队列扩展为同一来源的全量曲目。
+  @override
+  String? get queueSource => _queueSource;
+
+  /// 当前队列来源是否已被记录（旧版本快照没有来源信息）。
+  @override
+  bool get queueSourceTracked => _queueSourceTracked;
 
   /// 当前模式下的实际播放顺序（曲目下标队列；随机模式为洗牌顺序）。
   List<int> get playbackOrder => _queue.order;
@@ -222,11 +237,42 @@ class PlayerController extends ChangeNotifier
   /// 当前模式接下来的曲目（歌词预加载用）。
   List<Track> upcomingTracks({int limit = 8}) => _queue.upcoming(limit: limit);
 
-  Future<void> playFrom(List<Track> tracks, int index) async {
+  Future<void> playFrom(
+    List<Track> tracks,
+    int index, {
+    String? source,
+  }) async {
     if (tracks.isEmpty || index < 0 || index >= tracks.length) return;
+    _queueSource = source;
+    _queueSourceTracked = true;
     _queue.setQueue(tracks, index);
     ended = false;
     await _startCurrent();
+  }
+
+  /// 用同一来源的完整曲目列表替换播放队列（保持当前曲目与播放进度）。
+  ///
+  /// 不重新加载音频源，因此不会打断播放；随机模式下会以当前曲目为首重新
+  /// 洗牌，使后续随机播放覆盖完整曲目列表。来源不一致（用户在拉取期间切到
+  /// 了其它播放列表）或当前曲目不在新列表中时返回 false。
+  @override
+  bool expandQueue(
+    List<Track> tracks, {
+    String? keepTrackId,
+    String? source,
+    bool adopt = false,
+  }) {
+    if (_disposed || tracks.isEmpty) return false;
+    final canAdopt = adopt && _queueSource == null && !_queueSourceTracked;
+    if (source != _queueSource && !canAdopt) return false;
+    final currentId = current?.id ?? keepTrackId ?? '';
+    if (currentId.isEmpty) return false;
+    if (!_queue.replaceTracks(tracks, currentId)) return false;
+    _queueSource = source;
+    _queueSourceTracked = true;
+    _schedulePersist();
+    notifyListeners();
+    return true;
   }
 
   Future<void> toggle() async {
@@ -528,6 +574,10 @@ class PlayerController extends ChangeNotifier
         order: order,
         cursor: (map['cursor'] as num?)?.toInt(),
       );
+      final sourceRaw = map['queue_source'];
+      _queueSource =
+          sourceRaw is String && sourceRaw.isNotEmpty ? sourceRaw : null;
+      _queueSourceTracked = map['source_tracked'] == true;
       current = _queue.current;
       final posMs = (map['position_ms'] as num?)?.toInt() ?? 0;
       position = Duration(milliseconds: posMs < 0 ? 0 : posMs);
@@ -574,6 +624,7 @@ class PlayerController extends ChangeNotifier
         cursor: _queue.cursor,
         position: position,
         maxTracks: _maxPersistedQueue,
+        queueSource: _queueSource,
       );
       unawaited(prefs.setString(key, jsonEncode(data)));
     } catch (_) {

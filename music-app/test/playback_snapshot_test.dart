@@ -79,6 +79,31 @@ void main() {
     expect(restored.current?.id, 't600');
   });
 
+  test('播放快照：可选保存队列来源标识且兼容旧快照', () {
+    final snapshot = buildPlaybackSnapshot(
+      tracks: _tracks(3),
+      currentIndex: 1,
+      mode: PlaybackMode.shuffle,
+      order: const [1, 0, 2],
+      cursor: 0,
+      position: Duration.zero,
+      queueSource: '{"lang":["华语"]}',
+    );
+    expect(snapshot['queue_source'], '{"lang":["华语"]}');
+    expect(snapshot['source_tracked'], isTrue);
+
+    final legacy = buildPlaybackSnapshot(
+      tracks: _tracks(3),
+      currentIndex: 1,
+      mode: PlaybackMode.shuffle,
+      order: const [1, 0, 2],
+      cursor: 0,
+      position: Duration.zero,
+    );
+    expect(legacy.containsKey('queue_source'), isFalse);
+    expect(legacy['source_tracked'], isTrue);
+  });
+
   test('播放快照：小队列全量保存并兼容旧字段', () {
     final tracks = _tracks(10);
     final snapshot = buildPlaybackSnapshot(

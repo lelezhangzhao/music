@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../lyrics/lyrics_repository.dart';
 import '../models/models.dart';
 import '../services/app_controller.dart';
 import '../services/lyrics_controller.dart';
@@ -112,7 +113,7 @@ class _PlayerBarState extends State<PlayerBar> {
       p.mode.name,
       p.error,
       p.duration.inMilliseconds,
-      p.queue.length,
+      p.queueLength,
       p.queueIndex,
     ].join('|');
   }
@@ -157,10 +158,11 @@ class _PlayerBarState extends State<PlayerBar> {
           ),
         ],
       ),
-      padding: const EdgeInsets.fromLTRB(16, 10, 12, 10),
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          // 信息区独占一行：封面 + 歌名/歌手/当前歌词 + 收藏，避免被右侧控制按钮挤没。
           Row(
             children: [
               Expanded(
@@ -170,8 +172,8 @@ class _PlayerBarState extends State<PlayerBar> {
                   child: Row(
                     children: [
                       Container(
-                        width: 42,
-                        height: 42,
+                        width: 46,
+                        height: 46,
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(12),
                           gradient: LinearGradient(
@@ -201,6 +203,7 @@ class _PlayerBarState extends State<PlayerBar> {
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
                                       fontSize: 15,
+                                      height: 1.2,
                                       fontWeight: FontWeight.w600,
                                       color: AppColors.textPrimary,
                                     ),
@@ -216,7 +219,7 @@ class _PlayerBarState extends State<PlayerBar> {
                                 ],
                               ],
                             ),
-                            const SizedBox(height: 2),
+                            const SizedBox(height: 1),
                             Text(
                               player.loading
                                   ? '正在通过 P2P 隧道加载…'
@@ -225,9 +228,17 @@ class _PlayerBarState extends State<PlayerBar> {
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
                                 fontSize: 12,
+                                height: 1.25,
                                 color: AppColors.textSecondary,
                               ),
                             ),
+                            if (widget.lyrics != null) ...[
+                              const SizedBox(height: 2),
+                              _PlayerLyricLine(
+                                player: player,
+                                lyrics: widget.lyrics!,
+                              ),
+                            ],
                           ],
                         ),
                       ),
@@ -241,6 +252,13 @@ class _PlayerBarState extends State<PlayerBar> {
                   track: track,
                   compact: true,
                 ),
+            ],
+          ),
+          const SizedBox(height: 2),
+          _PlayerProgress(player: player),
+          // 控制区单独一行：左侧模式/音量，中间上一首/播放/下一首，右侧播放列表进度。
+          Row(
+            children: [
               IconButton(
                 tooltip: '播放模式：${player.mode.label}',
                 onPressed: () {
@@ -257,7 +275,7 @@ class _PlayerBarState extends State<PlayerBar> {
                     );
                 },
                 padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 34, minHeight: 38),
+                constraints: const BoxConstraints(minWidth: 38, minHeight: 40),
                 icon: Icon(
                   _modeIcon(player.mode),
                   size: 22,
@@ -270,73 +288,101 @@ class _PlayerBarState extends State<PlayerBar> {
                 tooltip: '音量 ${player.volumePercent}%',
                 onPressed: () => showVolumeSheet(context, player: player),
                 padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 34, minHeight: 38),
+                constraints: const BoxConstraints(minWidth: 38, minHeight: 40),
                 icon: Icon(
                   _volumeIcon(player.volumePercent),
                   size: 20,
                   color: AppColors.textSecondary,
                 ),
               ),
-              IconButton(
-                tooltip: '上一首',
-                onPressed: player.previous,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
-                icon: const Icon(
-                  Icons.skip_previous_rounded,
-                  size: 28,
-                  color: AppColors.textPrimary,
+              Expanded(
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    IconButton(
+                      tooltip: '上一首',
+                      onPressed: player.previous,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 42,
+                        minHeight: 42,
+                      ),
+                      icon: const Icon(
+                        Icons.skip_previous_rounded,
+                        size: 28,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                    Container(
+                      decoration: const BoxDecoration(
+                        color: AppColors.accent,
+                        shape: BoxShape.circle,
+                      ),
+                      child: player.loading
+                          ? const Padding(
+                              padding: EdgeInsets.all(13),
+                              child: SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            )
+                          : IconButton(
+                              tooltip: player.playing ? '暂停' : '播放',
+                              onPressed: player.toggle,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 44,
+                                minHeight: 44,
+                              ),
+                              icon: Icon(
+                                player.playing
+                                    ? Icons.pause_rounded
+                                    : Icons.play_arrow_rounded,
+                                size: 28,
+                                color: Colors.white,
+                              ),
+                            ),
+                    ),
+                    IconButton(
+                      tooltip: '下一首',
+                      onPressed: player.next,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 42,
+                        minHeight: 42,
+                      ),
+                      icon: const Icon(
+                        Icons.skip_next_rounded,
+                        size: 28,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              Container(
-                decoration: const BoxDecoration(
-                  color: AppColors.accent,
-                  shape: BoxShape.circle,
-                ),
-                child: player.loading
-                    ? const Padding(
-                        padding: EdgeInsets.all(13),
-                        child: SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Colors.white,
+              SizedBox(
+                width: 86,
+                child: player.queueLength > 1
+                    ? FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerRight,
+                        child: Text(
+                          '播放列表 ${player.queueIndex + 1} / ${player.queueLength}',
+                          maxLines: 1,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: AppColors.textSecondary,
                           ),
                         ),
                       )
-                    : IconButton(
-                        tooltip: player.playing ? '暂停' : '播放',
-                        onPressed: player.toggle,
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(
-                          minWidth: 44,
-                          minHeight: 44,
-                        ),
-                        icon: Icon(
-                          player.playing
-                              ? Icons.pause_rounded
-                              : Icons.play_arrow_rounded,
-                          size: 28,
-                          color: Colors.white,
-                        ),
-                      ),
-              ),
-              IconButton(
-                tooltip: '下一首',
-                onPressed: player.next,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
-                icon: const Icon(
-                  Icons.skip_next_rounded,
-                  size: 28,
-                  color: AppColors.textPrimary,
-                ),
+                    : null,
               ),
             ],
           ),
-          const SizedBox(height: 2),
-          _PlayerProgress(player: player),
           if (player.error != null)
             Padding(
               padding: const EdgeInsets.only(top: 2),
@@ -366,21 +412,116 @@ class _PlayerBarState extends State<PlayerBar> {
                 ],
               ),
             ),
-          if (player.queue.length > 1)
-            Padding(
-              padding: const EdgeInsets.only(top: 2),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  '播放列表 ${player.queueIndex + 1} / ${player.queue.length}',
-                  style: const TextStyle(
-                    fontSize: 11,
-                    color: AppColors.textSecondary,
-                  ),
-                ),
-              ),
-            ),
         ],
+      ),
+    );
+  }
+}
+
+/// 播放栏里的当前歌词行：同时监听播放器与歌词状态，仅在显示文本变化时刷新。
+class _PlayerLyricLine extends StatefulWidget {
+  const _PlayerLyricLine({required this.player, required this.lyrics});
+
+  final PlayerController player;
+  final LyricsController lyrics;
+
+  @override
+  State<_PlayerLyricLine> createState() => _PlayerLyricLineState();
+}
+
+class _PlayerLyricLineState extends State<_PlayerLyricLine> {
+  String _text = '';
+  bool _active = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.player.addListener(_onChanged);
+    widget.lyrics.addListener(_onChanged);
+    final initial = _resolve();
+    _text = initial.text;
+    _active = initial.active;
+  }
+
+  @override
+  void didUpdateWidget(covariant _PlayerLyricLine oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.player != widget.player) {
+      oldWidget.player.removeListener(_onChanged);
+      widget.player.addListener(_onChanged);
+    }
+    if (oldWidget.lyrics != widget.lyrics) {
+      oldWidget.lyrics.removeListener(_onChanged);
+      widget.lyrics.addListener(_onChanged);
+    }
+    _onChanged();
+  }
+
+  @override
+  void dispose() {
+    widget.player.removeListener(_onChanged);
+    widget.lyrics.removeListener(_onChanged);
+    super.dispose();
+  }
+
+  void _onChanged() {
+    final next = _resolve();
+    if (next.text == _text && next.active == _active) return;
+    if (!mounted) return;
+    setState(() {
+      _text = next.text;
+      _active = next.active;
+    });
+  }
+
+  ({String text, bool active}) _resolve() {
+    final lyrics = widget.lyrics;
+    switch (lyrics.status) {
+      case LyricsStatus.idle:
+      case LyricsStatus.loading:
+        return (text: '正在匹配歌词…', active: false);
+      case LyricsStatus.error:
+        return (text: '歌词加载失败', active: false);
+      case LyricsStatus.instrumental:
+        return (text: '纯音乐，请欣赏', active: false);
+      case LyricsStatus.notFound:
+        return (text: '暂无歌词', active: false);
+      case LyricsStatus.found:
+        final doc = lyrics.document;
+        if (doc == null || doc.isEmpty) {
+          return (text: '暂无歌词', active: false);
+        }
+        if (doc.synced) {
+          final current = lyrics.lineTextAt(widget.player.position);
+          if (current != null) return (text: current, active: true);
+          // 前奏阶段：用第一句非空歌词作预览，避免歌词区域一直空白。
+          for (final line in doc.lines) {
+            final text = line.text.trim();
+            if (text.isNotEmpty) return (text: text, active: false);
+          }
+          return (text: '暂无歌词', active: false);
+        }
+        for (final line in doc.lines) {
+          final text = line.text.trim();
+          if (text.isNotEmpty) return (text: text, active: false);
+        }
+        return (text: '暂无歌词', active: false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      _text,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontSize: 12.5,
+        height: 1.25,
+        fontWeight: _active ? FontWeight.w500 : FontWeight.w400,
+        color: _active
+            ? AppColors.accent2
+            : AppColors.textSecondary.withValues(alpha: 0.9),
       ),
     );
   }

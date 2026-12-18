@@ -18,6 +18,7 @@ Map<String, dynamic> buildPlaybackSnapshot({
   required int cursor,
   required Duration position,
   int maxTracks = maxPersistedQueueTracks,
+  String? queueSource,
 }) {
   final safePositionMs =
       position.inMilliseconds < 0 ? 0 : position.inMilliseconds;
@@ -29,6 +30,9 @@ Map<String, dynamic> buildPlaybackSnapshot({
       'order': const <int>[],
       'cursor': -1,
       'position_ms': safePositionMs,
+      'source_tracked': true,
+      if (queueSource != null && queueSource.isNotEmpty)
+        'queue_source': queueSource,
     };
   }
 
@@ -86,6 +90,9 @@ Map<String, dynamic> buildPlaybackSnapshot({
     'order': windowOrder,
     'cursor': windowCursor < 0 ? 0 : windowCursor,
     'position_ms': safePositionMs,
+    'source_tracked': true,
+    if (queueSource != null && queueSource.isNotEmpty)
+      'queue_source': queueSource,
   };
 }
 
