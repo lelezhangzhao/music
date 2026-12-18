@@ -43,7 +43,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _lastUpdateKey = '';
 
   List<Track> _tracks = <Track>[];
-  TrackFilter _filter = TrackFilter();
+  TrackFilter _filter = TrackFilter.defaults();
   Facets? _facets;
   int _total = 0;
   bool _loading = false;
@@ -74,9 +74,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (saved != null) {
       try {
         _filter = TrackFilter.fromJson(saved);
+        // 旧版本保存的空筛选或仅排序偏好：补上默认「华语」语种，
+        // 已有搜索词、收藏等有效筛选时保持不变。
+        if (!_filter.hasAnyCondition) {
+          _filter.langs.addAll(kDefaultFilterLangs);
+        }
       } catch (_) {
-        // 忽略无法解析的历史筛选
+        // 忽略无法解析的历史筛选，回退到默认中文筛选
+        _filter = TrackFilter.defaults();
       }
+    } else {
+      _filter = TrackFilter.defaults();
     }
     final restoredQuery = _filter.query;
     if (restoredQuery.isNotEmpty) {

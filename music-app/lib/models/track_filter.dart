@@ -41,6 +41,9 @@ class FilterChipEntry {
       : '$label: ${displayLabel ?? value}';
 }
 
+/// 默认筛选语种：中文歌在曲库中归入「华语」。
+const Set<String> kDefaultFilterLangs = <String>{'华语'};
+
 /// 曲库筛选条件：不同维度 AND，同维度多选 OR。
 class TrackFilter {
   TrackFilter({
@@ -63,6 +66,9 @@ class TrackFilter {
         genres = {...?genres},
         albums = {...?albums},
         decades = {...?decades};
+
+  /// 默认筛选：未保存筛选记忆时优先展示中文（华语）歌曲。
+  factory TrackFilter.defaults() => TrackFilter(langs: kDefaultFilterLangs);
 
   String query;
   final Set<String> artists;

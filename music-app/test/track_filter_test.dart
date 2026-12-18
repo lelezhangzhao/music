@@ -21,6 +21,17 @@ void main() {
     expect(restored.toQuery()['q'], '轻音乐');
   });
 
+  test('默认筛选选中语种「华语」且可序列化恢复', () {
+    final filter = TrackFilter.defaults();
+
+    expect(filter.langs, {'华语'});
+    expect(filter.toQuery()['lang'], ['华语']);
+    expect(filter.hasAnyCondition, isTrue);
+
+    final restored = TrackFilter.fromJson(filter.toJson());
+    expect(restored.langs, {'华语'});
+  });
+
   test('旧版筛选记忆缺少 query 字段时回退为空字符串', () {
     final restored = TrackFilter.fromJson(<String, dynamic>{
       'sort': 'title',
