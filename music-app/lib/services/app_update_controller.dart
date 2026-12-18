@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/app_release.dart';
+import '../models/release_notes.dart';
 import 'api_client.dart';
 import 'app_update_bridge.dart';
 import 'update_engine.dart';
@@ -24,7 +25,8 @@ enum AppUpdateStage {
 }
 
 /// 应用内热更新控制器：
-/// - 检查服务端最新发布清单（24 小时自动检查一次，也可手动检查）；
+/// - 每次打开 App 检查一次服务端最新发布清单，同一版本只提醒一次，也可手动检查；
+/// - 更新完成后首次打开 App 展示一次当前版本（或跨版本）的 release note；
 /// - 优先下载差分补丁并在后台 isolate 中与当前安装包合成新 APK，失败时回退全量下载；
 /// - 严格校验大小、SHA-256、包名/版本号与签名后，通过系统安装器覆盖安装。
 class AppUpdateController extends ChangeNotifier {
@@ -33,22 +35,29 @@ class AppUpdateController extends ChangeNotifier {
     required String? Function() baseUrlProvider,
     AppUpdateBridge? bridge,
     UpdateEngine? engine,
+    Future<AppReleaseInfo?> Function(String baseUrl)? fetchLatestRelease,
+    Future<Map<int, String>> Function()? releaseNotesLoader,
   })  : _prefs = prefs,
         _baseUrlProvider = baseUrlProvider,
         bridge = bridge ?? createAppUpdateBridge(),
-        _engine = engine ?? createUpdateEngine();
+        _engine = engine ?? createUpdateEngine(),
+        _fetchLatestRelease = fetchLatestRelease,
+        _releaseNotesLoader = releaseNotesLoader;
 
   static const _lastCheckKey = 'app_update_last_check_ms';
   static const _cachedReleaseKey = 'app_update_cached_release';
   static const _preparedKey = 'app_update_prepared';
-  static const _bannerVersionKey = 'app_update_banner_version';
-  static const _checkInterval = Duration(hours: 24);
+  static const _notifiedVersionKey = 'app_update_notified_version';
+  static const _lastRunVersionKey = 'app_update_last_run_version';
+  static const _notesShownVersionKey = 'app_update_notes_shown_version';
   static const _diskSlack = 32 * 1024 * 1024;
 
   final SharedPreferences? _prefs;
   final String? Function() _baseUrlProvider;
   final AppUpdateBridge bridge;
   final UpdateEngine _engine;
+  final Future<AppReleaseInfo?> Function(String baseUrl)? _fetchLatestRelease;
+  final Future<Map<int, String>> Function()? _releaseNotesLoader;
 
   AppInfo? current;
   AppReleaseInfo? release;
@@ -65,15 +74,37 @@ class AppUpdateController extends ChangeNotifier {
   bool _working = false;
   bool _installAfterPermission = false;
   bool _disposed = false;
-  int? _pendingBannerVersion;
+  bool _autoCheckStarted = false;
+  int? _pendingUpdateNoticeVersion;
+  int? _pendingWhatsNewVersion;
+  String _pendingWhatsNewNotes = '';
+  Map<int, String> _bundledNotes = const <int, String>{};
   String? _installedSha256;
   String? _readyApkPath;
   int _lastProgressNotifyMs = 0;
 
-  int? get pendingBannerVersion => _pendingBannerVersion;
+  /// 打开 App 发现新版本时待弹出的一次性提醒版本号。
+  int? get pendingUpdateNoticeVersion => _pendingUpdateNoticeVersion;
 
-  void clearPendingBanner() {
-    _pendingBannerVersion = null;
+  void clearPendingUpdateNotice() {
+    _pendingUpdateNoticeVersion = null;
+  }
+
+  /// 更新完成后首次打开需展示的 release note。
+  int? get pendingWhatsNewVersion => _pendingWhatsNewVersion;
+
+  String get pendingWhatsNewNotes => _pendingWhatsNewNotes;
+
+  void clearPendingWhatsNew() {
+    _pendingWhatsNewVersion = null;
+    _pendingWhatsNewNotes = '';
+  }
+
+  /// 更新说明优先取发布清单，缺失时回退到安装包内置的 release note。
+  String releaseNotes(AppReleaseInfo release) {
+    final remote = release.notes.trim();
+    if (remote.isNotEmpty) return remote;
+    return _bundledNotes[release.versionCode]?.trim() ?? '';
   }
 
   bool get hasUpdate =>
@@ -115,8 +146,9 @@ class AppUpdateController extends ChangeNotifier {
       ? '—'
       : 'v${current!.versionName} (${current!.versionCode})';
 
-  String? get latestVersionLabel =>
-      release == null ? null : 'v${release!.versionName} (${release!.versionCode})';
+  String? get latestVersionLabel => release == null
+      ? null
+      : 'v${release!.versionName} (${release!.versionCode})';
 
   Future<void> initialize() => _initFuture ??= _doInitialize();
 
@@ -131,6 +163,7 @@ class AppUpdateController extends ChangeNotifier {
       current = info;
       supported = true;
       await _cleanupForInstalledVersion(info);
+      await _prepareReleaseNotes(info);
       _restoreCachedRelease();
       if (release != null) {
         await _restorePrepared();
@@ -177,6 +210,60 @@ class AppUpdateController extends ChangeNotifier {
     }
   }
 
+  Future<void> _prepareReleaseNotes(AppInfo info) async {
+    Map<int, String> notes;
+    try {
+      notes =
+          await (_releaseNotesLoader?.call() ?? AppReleaseNotes.loadBundled());
+    } catch (_) {
+      notes = const <int, String>{};
+    }
+    _bundledNotes = notes;
+    final prefs = _prefs;
+    if (prefs == null) return;
+    final lastRun = prefs.getInt(_lastRunVersionKey) ?? 0;
+    final shown = prefs.getInt(_notesShownVersionKey) ?? 0;
+    if (lastRun == 0) {
+      // 旧版本升级到首个带更新说明的版本时，已有本地偏好视为老用户。
+      final hadHistory = prefs.getKeys().any((key) =>
+          key == 'server_url' ||
+          key == 'token' ||
+          key == 'username' ||
+          key == _lastCheckKey ||
+          key == _cachedReleaseKey ||
+          key == _preparedKey);
+      if (hadHistory) {
+        if (shown < info.versionCode) {
+          final text = notes[info.versionCode]?.trim() ?? '';
+          if (text.isNotEmpty) {
+            _scheduleWhatsNew(info.versionCode, text);
+            await prefs.setInt(_notesShownVersionKey, info.versionCode);
+          }
+        }
+      } else {
+        await prefs.setInt(_notesShownVersionKey, info.versionCode);
+      }
+    } else if (info.versionCode > lastRun && info.versionCode > shown) {
+      final text = AppReleaseNotes.notesBetween(
+        notes,
+        fromExclusive: lastRun,
+        toInclusive: info.versionCode,
+      );
+      if (text.isNotEmpty) {
+        _scheduleWhatsNew(info.versionCode, text);
+        await prefs.setInt(_notesShownVersionKey, info.versionCode);
+      }
+    }
+    if (info.versionCode != lastRun) {
+      await prefs.setInt(_lastRunVersionKey, info.versionCode);
+    }
+  }
+
+  void _scheduleWhatsNew(int versionCode, String notes) {
+    _pendingWhatsNewVersion = versionCode;
+    _pendingWhatsNewNotes = notes.trim();
+  }
+
   void _restoreCachedRelease() {
     release = null;
     final raw = _prefs?.getString(_cachedReleaseKey);
@@ -193,7 +280,8 @@ class AppUpdateController extends ChangeNotifier {
       }
       if (cached.signerSha256.isNotEmpty &&
           info.signerSha256.isNotEmpty &&
-          cached.signerSha256.toLowerCase() != info.signerSha256.toLowerCase()) {
+          cached.signerSha256.toLowerCase() !=
+              info.signerSha256.toLowerCase()) {
         return;
       }
       release = cached;
@@ -226,13 +314,11 @@ class AppUpdateController extends ChangeNotifier {
     }
   }
 
-  /// 启动后自动检查：距离上次检查超过 24 小时才请求服务端。
+  /// 启动后自动检查：每次进程启动检查一次服务端最新发布清单。
   Future<void> autoCheck() async {
     await initialize();
-    if (!supported || _checking || _working) return;
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final last = _prefs?.getInt(_lastCheckKey) ?? 0;
-    if (last > 0 && now - last < _checkInterval.inMilliseconds) return;
+    if (!supported || _checking || _working || _autoCheckStarted) return;
+    _autoCheckStarted = true;
     await checkForUpdate(silent: true);
   }
 
@@ -252,28 +338,36 @@ class AppUpdateController extends ChangeNotifier {
       stage = AppUpdateStage.checking;
       _notify();
     }
-    final client = ApiClient(base);
+    final fetcher = _fetchLatestRelease;
     try {
-      final latest = await client.latestAppRelease();
+      AppReleaseInfo? latest;
+      if (fetcher != null) {
+        latest = await fetcher(base);
+      } else {
+        final client = ApiClient(base);
+        try {
+          latest = await client.latestAppRelease();
+        } finally {
+          client.close();
+        }
+      }
       final now = DateTime.now().millisecondsSinceEpoch;
       await _prefs?.setInt(_lastCheckKey, now);
       if (latest == null ||
-          latest.versionCode <= info.versionCode ||
-          latest.packageName != info.packageName) {
-        release = null;
-        patch = null;
-        _readyApkPath = null;
-        installerOpened = false;
-        errorMessage = null;
-        await _prefs?.remove(_cachedReleaseKey);
-        await _prefs?.remove(_preparedKey);
-        stage = AppUpdateStage.upToDate;
-        _pendingBannerVersion = null;
+          latest.packageName != info.packageName ||
+          latest.versionCode < info.versionCode) {
+        await _clearUpToDateState();
+        return;
+      }
+      if (latest.versionCode == info.versionCode) {
+        await _maybeScheduleRemoteWhatsNew(info, latest);
+        await _clearUpToDateState();
         return;
       }
       if (latest.signerSha256.isNotEmpty &&
           info.signerSha256.isNotEmpty &&
-          latest.signerSha256.toLowerCase() != info.signerSha256.toLowerCase()) {
+          latest.signerSha256.toLowerCase() !=
+              info.signerSha256.toLowerCase()) {
         release = latest;
         patch = null;
         _readyApkPath = null;
@@ -293,9 +387,10 @@ class AppUpdateController extends ChangeNotifier {
         stage = AppUpdateStage.available;
       }
       if (silent) {
-        final notified = _prefs?.getInt(_bannerVersionKey) ?? 0;
-        if (latest.versionCode != notified) {
-          _pendingBannerVersion = latest.versionCode;
+        final notified = _prefs?.getInt(_notifiedVersionKey) ?? 0;
+        if (latest.versionCode > notified) {
+          _pendingUpdateNoticeVersion = latest.versionCode;
+          await _prefs?.setInt(_notifiedVersionKey, latest.versionCode);
         }
       }
     } catch (e) {
@@ -304,10 +399,33 @@ class AppUpdateController extends ChangeNotifier {
         stage = AppUpdateStage.error;
       }
     } finally {
-      client.close();
       _checking = false;
       _notify();
     }
+  }
+
+  Future<void> _clearUpToDateState() async {
+    release = null;
+    patch = null;
+    _readyApkPath = null;
+    installerOpened = false;
+    errorMessage = null;
+    await _prefs?.remove(_cachedReleaseKey);
+    await _prefs?.remove(_preparedKey);
+    stage = AppUpdateStage.upToDate;
+    _pendingUpdateNoticeVersion = null;
+  }
+
+  Future<void> _maybeScheduleRemoteWhatsNew(
+    AppInfo info,
+    AppReleaseInfo latest,
+  ) async {
+    final remoteNotes = latest.notes.trim();
+    if (remoteNotes.isEmpty) return;
+    final shown = _prefs?.getInt(_notesShownVersionKey) ?? 0;
+    if (shown >= info.versionCode) return;
+    _scheduleWhatsNew(info.versionCode, remoteNotes);
+    await _prefs?.setInt(_notesShownVersionKey, info.versionCode);
   }
 
   Future<AppPatchInfo?> _selectPatch(AppReleaseInfo latest) async {
@@ -630,9 +748,7 @@ class AppUpdateController extends ChangeNotifier {
         throw AppUpdateException('安装包已不存在，请重新下载');
       } else {
         throw AppUpdateException(
-          result.message?.isNotEmpty == true
-              ? result.message!
-              : '无法打开系统安装界面',
+          result.message?.isNotEmpty == true ? result.message! : '无法打开系统安装界面',
         );
       }
     } catch (e) {

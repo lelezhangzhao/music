@@ -4,7 +4,7 @@
 # 用法：
 #   deploy/scripts/publish-apk.sh <apk路径> [选项]
 # 选项：
-#   --notes "更新说明"          版本说明
+#   --notes "更新说明"          版本说明（省略时读取 music-app/assets/release_notes.json 中对应 versionCode 的说明；缺失则报错）
 #   --mandatory                 强制更新标记
 #   --min-supported <code>      低于该 versionCode 的客户端只能下载全量包（默认 1）
 #   --keep <n>                  保留最近多少个旧版本用于直出差分补丁（默认 3）
@@ -83,6 +83,35 @@ if [[ ! "$VERSION_CODE" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
+# 每次更新都必须附带 Release Note：显式 --notes 优先，否则读取安装包内置说明。
+trim_notes() {
+  printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+NOTES="$(trim_notes "$NOTES")"
+if [[ -z "$NOTES" ]]; then
+  NOTES_FILE="$REPO_ROOT/music-app/assets/release_notes.json"
+  if [[ -f "$NOTES_FILE" ]]; then
+    NOTES="$(python3 - "$NOTES_FILE" "$VERSION_CODE" <<'PY'
+import json, sys
+path, code = sys.argv[1], sys.argv[2]
+try:
+    data = json.load(open(path, encoding="utf-8"))
+except Exception as exc:
+    print(f"读取 {path} 失败: {exc}", file=sys.stderr)
+    sys.exit(1)
+notes = data.get(code, "") if isinstance(data, dict) else ""
+print(notes.strip() if isinstance(notes, str) else "")
+PY
+)"
+    NOTES="$(trim_notes "$NOTES")"
+  fi
+fi
+if [[ -z "$NOTES" ]]; then
+  echo "错误：缺少 Release Note。请先在 music-app/assets/release_notes.json 为 versionCode $VERSION_CODE 添加说明，或通过 --notes 传入。" >&2
+  exit 1
+fi
+echo "Release Note: $NOTES"
+
 # 校验签名并提取签名证书 SHA-256
 if ! "$APKSIGNER" verify --print-certs "$APK" >/tmp/apksigner-publish.out 2>/tmp/apksigner-publish.err; then
   echo "错误：apksigner 校验失败：" >&2
@@ -157,6 +186,9 @@ echo "$LATEST_JSON" | python3 -c '
 import json, sys
 m = json.load(sys.stdin)
 assert m.get("version_code") is not None, "missing version_code"
+notes = (m.get("notes") or "").strip()
+assert notes, "missing release notes"
+print("release note:", notes.splitlines()[0])
 for p in m.get("patches", []):
     print("patch", p["from_version_code"], "->", p["to_version_code"], p["size"], "bytes")
 '

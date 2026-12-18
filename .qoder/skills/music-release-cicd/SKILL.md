@@ -42,6 +42,8 @@ curl -s "https://api.github.com/repos/lelezhangzhao/music/actions/runs?head_sha=
 
 环境：Flutter `/home/zhangzhao/flutter-sdk`、JDK21 `/home/zhangzhao/music-tools/jdk21`、Android SDK `/home/zhangzhao/music-tools/android-sdk`；手机 Redmi Note 12 Turbo（adb 序列号 `9435294a`）插在 Windows 主机 `zhaozhang@10.24.96.57` 上；包名 `com.localmusic.music_app`。
 
+**Release Note 要求：每次发版前为当前 `versionCode` 在 `music-app/assets/release_notes.json` 写明 Release Note；发布线上热更新 `deploy/scripts/publish-apk.sh <apk>` 时会自动读取该条目（也可用 `--notes` 覆盖），缺少说明会直接失败。**
+
 1) 构建 release APK（增量约 5-15 秒）：
 
 ```bash

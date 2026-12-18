@@ -84,6 +84,10 @@ func run(dir, apkPath, packageName string, versionCode int, versionName, signerS
 	if packageName == "" || versionCode <= 0 || versionName == "" {
 		return errors.New("-package-name, -version-code (>0) and -version-name are required")
 	}
+	notes = strings.TrimSpace(notes)
+	if notes == "" {
+		return errors.New("-notes is required: every release must include release notes")
+	}
 	signerSHA = strings.ToLower(strings.TrimSpace(signerSHA))
 	if !sha256Pattern.MatchString(signerSHA) {
 		return errors.New("-signer-sha256 must be a 64-char lowercase hex sha256")

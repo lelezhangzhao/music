@@ -8,6 +8,7 @@ import 'services/widget_sync.dart';
 import 'ui/home_page.dart';
 import 'ui/login_page.dart';
 import 'ui/theme.dart';
+import 'ui/update_prompt_host.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -39,20 +40,23 @@ class MusicApp extends StatelessWidget {
       title: '本地曲库',
       debugShowCheckedModeBanner: false,
       theme: buildAppTheme(),
-      home: AnimatedBuilder(
-        animation: controller,
-        builder: (context, _) {
-          if (controller.initializing) {
-            return const _SplashScreen();
-          }
-          if (!controller.loggedIn) {
-            return LoginPage(controller: controller);
-          }
-          return HomePage(
-            key: ValueKey<int>(controller.sessionKey),
-            controller: controller,
-          );
-        },
+      home: UpdatePromptHost(
+        controller: controller,
+        child: AnimatedBuilder(
+          animation: controller,
+          builder: (context, _) {
+            if (controller.initializing) {
+              return const _SplashScreen();
+            }
+            if (!controller.loggedIn) {
+              return LoginPage(controller: controller);
+            }
+            return HomePage(
+              key: ValueKey<int>(controller.sessionKey),
+              controller: controller,
+            );
+          },
+        ),
       ),
     );
   }

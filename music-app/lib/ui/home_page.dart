@@ -40,7 +40,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Timer? _debounce;
   AudioCache? _watchedCache;
   bool _storagePromptShown = false;
-  bool _updateBannerShowing = false;
   String _lastUpdateKey = '';
 
   List<Track> _tracks = <Track>[];
@@ -195,38 +194,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _lastUpdateKey = key;
       if (mounted) setState(() {});
     }
-    final version = update.pendingBannerVersion;
-    if (version == null) return;
-    final release = update.release;
-    update.clearPendingBanner();
-    if (release == null || _updateBannerShowing) return;
-    _updateBannerShowing = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) {
-        _updateBannerShowing = false;
-        return;
-      }
-      ScaffoldMessenger.of(context)
-          .showSnackBar(
-            SnackBar(
-              content: Text(
-                '发现新版本 v${release.versionName}（${release.versionCode}）',
-              ),
-              duration: const Duration(seconds: 10),
-              action: SnackBarAction(
-                label: '查看更新',
-                onPressed: () {
-                  _updateBannerShowing = false;
-                  unawaited(_openUpdateSheet());
-                },
-              ),
-            ),
-          )
-          .closed
-          .whenComplete(() {
-        _updateBannerShowing = false;
-      });
-    });
   }
 
   Future<void> _bootstrap() async {
