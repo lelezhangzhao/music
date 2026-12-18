@@ -28,9 +28,28 @@ func toPionICEServers(list []model.ICEServer) []webrtc.ICEServer {
 	return out
 }
 
+// virtualInterfacePrefixes 容器/虚拟机常见虚拟网卡前缀，
+// 这些接口的地址无法被远端直连，不应作为 ICE 候选暴露。
+var virtualInterfacePrefixes = []string{
+	"docker", "br-", "veth", "virbr", "podman", "lxc", "lxd", "incus",
+	"cni", "cali", "cilium", "flannel", "vxlan", "kube",
+	"vmnet", "vboxnet",
+}
+
+func shouldUseICEInterface(name string) bool {
+	lower := strings.ToLower(name)
+	for _, prefix := range virtualInterfacePrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
 func newPeerConnection(ice []model.ICEServer) (*webrtc.PeerConnection, error) {
 	var se webrtc.SettingEngine
 	se.SetIncludeLoopbackCandidate(true)
+	se.SetInterfaceFilter(shouldUseICEInterface)
 	api := webrtc.NewAPI(webrtc.WithSettingEngine(se))
 	return api.NewPeerConnection(webrtc.Configuration{ICEServers: toPionICEServers(ice)})
 }
