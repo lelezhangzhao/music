@@ -936,13 +936,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               active: _filter.sort != 'default',
             ),
           ),
-          const SizedBox(width: 8),
-          _ToolbarButton(
-            icon: Icons.checklist_rounded,
-            label: _selecting ? '多选 ${_selectedIds.length}' : '多选',
-            active: _selecting,
-            onTap: _toggleSelecting,
-          ),
         ],
       ),
     );
@@ -1298,6 +1291,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               padding: const EdgeInsets.symmetric(horizontal: 14),
               minimumSize: const Size(0, 34),
             ),
+          ),
+          const SizedBox(width: 4),
+          TextButton(
+            onPressed: _toggleSelecting,
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              minimumSize: const Size(0, 30),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            child: const Text('取消', style: TextStyle(fontSize: 12.5)),
           ),
         ],
       ),
