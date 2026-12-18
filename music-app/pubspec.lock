@@ -58,12 +58,11 @@ packages:
     source: hosted
     version: "6.8.1"
   audioplayers_android:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
-      name: audioplayers_android
-      sha256: f5ff5b15620fbab8cb0849e9636c48e2b96c3f0f71723bbbe2ad3c761b205f05
-      url: "https://pub.dev"
-    source: hosted
+      path: "packages/audioplayers_android"
+      relative: true
+    source: path
     version: "5.3.0"
   audioplayers_darwin:
     dependency: transitive
