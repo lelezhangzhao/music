@@ -23,6 +23,10 @@ import (
 
 const schemaVersion = "3"
 
+// trackBuildVersion is bumped whenever buildTrack output changes so that the
+// next Scan rebuilds metadata from files without wiping the tracks table.
+const trackBuildVersion = "2"
+
 const schema = `
 CREATE TABLE IF NOT EXISTS tracks (
 	id TEXT PRIMARY KEY,
@@ -250,8 +254,37 @@ func trackID(rel string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+func (l *Library) needsRebuild() bool {
+	if l.db == nil {
+		return false
+	}
+	var v string
+	err := l.db.QueryRow(`SELECT value FROM meta WHERE key = 'track_build_version'`).Scan(&v)
+	if err == sql.ErrNoRows {
+		return true
+	}
+	if err != nil {
+		log.Printf("library: read build version: %v", err)
+		return false
+	}
+	return v != trackBuildVersion
+}
+
+func (l *Library) markBuildVersion() error {
+	if l.db == nil {
+		return nil
+	}
+	_, err := l.db.Exec(`INSERT INTO meta (key, value) VALUES ('track_build_version', ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, trackBuildVersion)
+	return err
+}
+
 // Scan walks the library directory, updates metadata/SQLite and returns the diff.
 func (l *Library) Scan() (ScanResult, error) {
+	forceRebuild := l.needsRebuild()
+	if forceRebuild {
+		log.Printf("library: build version outdated, rebuilding metadata for all tracks")
+	}
 	type fileInfo struct {
 		rel   string
 		abs   string
@@ -317,10 +350,12 @@ func (l *Library) Scan() (ScanResult, error) {
 
 	for _, f := range files {
 		id := trackID(f.rel)
-		if old, ok := oldTracks[id]; ok && oldRels[id] == f.rel && old.Size == f.size && old.Mtime == f.mtime {
-			newTracks[id] = old
-			newRels[id] = f.rel
-			continue
+		if !forceRebuild {
+			if old, ok := oldTracks[id]; ok && oldRels[id] == f.rel && old.Size == f.size && old.Mtime == f.mtime {
+				newTracks[id] = old
+				newRels[id] = f.rel
+				continue
+			}
 		}
 		t := l.buildTrack(id, f.rel, f.abs, f.ext, f.size, f.mtime)
 		newTracks[id] = t
@@ -343,6 +378,11 @@ func (l *Library) Scan() (ScanResult, error) {
 	if err := l.persist(res, newRels); err != nil {
 		return res, err
 	}
+	if forceRebuild {
+		if err := l.markBuildVersion(); err != nil {
+			log.Printf("library: save build version: %v", err)
+		}
+	}
 	l.mu.Lock()
 	l.tracks = newTracks
 	l.rels = newRels
@@ -362,24 +402,49 @@ func trackChanged(a, b model.Track) bool {
 }
 
 func (l *Library) buildTrack(id, rel, abs, ext string, size, mtime int64) model.Track {
-	rid := ridFromRel(rel)
+	fileRID := filenameRID(rel)
+	dirRID := folderRID(rel)
+	rid := fileRID
+	if rid == "" {
+		rid = dirRID
+	}
 	base := filepath.Base(abs)
 	ft, fa := ParseFilename(base)
+
+	// A numeric prefix on the file name identifies one song and may use the
+	// full Excel row (title/artist/lang/category).
 	var meta ExcelMeta
-	hasMeta := false
-	if m, ok := l.meta[rid]; ok {
-		meta = m
-		hasMeta = true
+	hasFileMeta := false
+	if fileRID != "" {
+		if m, ok := l.meta[fileRID]; ok {
+			meta = m
+			hasFileMeta = true
+		}
 	}
+	// A numeric top-level directory is usually a collection/album: only inherit
+	// its lang/category, never overwrite individual track titles/artists.
+	var dirMeta ExcelMeta
+	hasDirMeta := false
+	if dirRID != "" && !hasFileMeta {
+		if m, ok := l.meta[dirRID]; ok {
+			dirMeta = m
+			hasDirMeta = true
+		}
+	}
+
 	tg := readAllTags(abs)
-	title := meta.Title
+	title := ""
+	artist := ""
+	if hasFileMeta {
+		title = meta.Title
+		artist = meta.Artist
+	}
 	if title == "" {
 		title = tg.Title
 	}
 	if title == "" {
 		title = ft
 	}
-	artist := meta.Artist
 	if artist == "" {
 		artist = tg.Artist
 	}
@@ -393,9 +458,18 @@ func (l *Library) buildTrack(id, rel, abs, ext string, size, mtime int64) model.
 		artist = "未知歌手"
 	}
 	lang, category := "", ""
-	if hasMeta {
+	if hasFileMeta {
 		lang = meta.Lang
 		category = meta.Category
+	} else if hasDirMeta {
+		lang = dirMeta.Lang
+		category = dirMeta.Category
+	}
+	lang = normalizeLang(lang)
+	category = strings.TrimSpace(category)
+	if lang == "" {
+		lyricsStatus, lyricsLines := l.lyricsHint(id)
+		lang = inferLang(title, artist, tg.Album, tg.Genre, category, lyricsStatus, lyricsLines)
 	}
 	tags := deriveTags(title, category, lang)
 	return model.Track{
@@ -404,6 +478,17 @@ func (l *Library) buildTrack(id, rel, abs, ext string, size, mtime int64) model.
 		Lang: lang, Category: category, Artists: splitArtists(artist),
 		Composer: tg.Composer, Genre: tg.Genre, Year: tg.Year, Tags: tags,
 	}
+}
+
+func (l *Library) lyricsHint(trackID string) (status, lines string) {
+	if l.db == nil {
+		return "", ""
+	}
+	err := l.db.QueryRow(`SELECT status, lines FROM lyrics WHERE track_id = ?`, trackID).Scan(&status, &lines)
+	if err != nil {
+		return "", ""
+	}
+	return status, lines
 }
 
 func (l *Library) persist(res ScanResult, newRels map[string]string) error {

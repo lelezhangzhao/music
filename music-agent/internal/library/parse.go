@@ -209,19 +209,40 @@ func deriveTags(title, category, lang string) []string {
 	return tags
 }
 
-func ridFromRel(rel string) string {
+// filenameRID returns the numeric ID prefix of the file name (e.g. 12345_song.mp3 -> 12345).
+func filenameRID(rel string) string {
 	base := filepath.Base(filepath.FromSlash(rel))
 	if m := leadingRIDRe.FindStringSubmatch(base); len(m) == 2 {
 		return m[1]
 	}
+	return ""
+}
+
+// folderRID returns the numeric ID of the top-level directory, which may be a
+// pure number (61163) or start with a numeric prefix (60272_album).
+func folderRID(rel string) string {
 	parts := strings.Split(filepath.ToSlash(rel), "/")
-	if len(parts) > 1 {
-		seg := parts[0]
-		if seg != "" && allDigits(seg) {
-			return seg
-		}
+	if len(parts) <= 1 {
+		return ""
+	}
+	seg := parts[0]
+	if seg == "" {
+		return ""
+	}
+	if allDigits(seg) {
+		return seg
+	}
+	if m := leadingRIDRe.FindStringSubmatch(seg); len(m) == 2 {
+		return m[1]
 	}
 	return ""
+}
+
+func ridFromRel(rel string) string {
+	if rid := filenameRID(rel); rid != "" {
+		return rid
+	}
+	return folderRID(rel)
 }
 
 func allDigits(s string) bool {
