@@ -41,7 +41,21 @@ class DailyRecommendResult {
   final int total;
 }
 
-class ApiClient {
+/// 用户收藏的服务端读写接口；[ApiClient] 为生产实现，单测可注入假实现。
+abstract class FavoritesRemote {
+  Future<List<Track>> fetchFavorites({String agentId = ''});
+
+  /// 显式设置收藏状态；[track] 为可选的曲目元数据快照，
+  /// 便于曲库重命名/重建后客户端用旧收藏对账映射到新曲目 ID。
+  Future<void> setFavorite({
+    required String trackId,
+    required bool favorite,
+    String agentId = '',
+    Track? track,
+  });
+}
+
+class ApiClient implements FavoritesRemote {
   ApiClient(String baseUrl) : _baseUrl = _normalize(baseUrl);
 
   final String _baseUrl;
@@ -254,6 +268,49 @@ class ApiClient {
             if (agentId.isNotEmpty) 'agent_id': agentId,
           }),
           headers: _headers(),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) _throwHttp(resp);
+  }
+
+  @override
+  Future<List<Track>> fetchFavorites({String agentId = ''}) async {
+    final resp = await _http
+        .get(
+          _uri('/api/v1/library/favorites', {
+            if (agentId.isNotEmpty) 'agent_id': agentId,
+          }),
+          headers: _headers(),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) _throwHttp(resp);
+    final map = await _decodeMap(resp);
+    final raw = map['favorites'];
+    if (raw is! List) return const <Track>[];
+    return raw
+        .whereType<Map>()
+        .map((e) => Track.fromJson(e.cast<String, dynamic>()))
+        .where((t) => t.id.isNotEmpty)
+        .toList();
+  }
+
+  @override
+  Future<void> setFavorite({
+    required String trackId,
+    required bool favorite,
+    String agentId = '',
+    Track? track,
+  }) async {
+    final resp = await _http
+        .post(
+          _uri('/api/v1/library/favorites'),
+          headers: _headers(json: true),
+          body: jsonEncode({
+            if (agentId.isNotEmpty) 'agent_id': agentId,
+            'track_id': trackId,
+            'favorite': favorite,
+            if (favorite && track != null) 'track': track.toJson(),
+          }),
         )
         .timeout(const Duration(seconds: 15));
     if (resp.statusCode != 200) _throwHttp(resp);

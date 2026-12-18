@@ -425,7 +425,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   void _toggleFavoritesOnly() {
     setState(() => _filter.favoritesOnly = !_filter.favoritesOnly);
-    _applyFilter();
+    if (_filter.favoritesOnly) {
+      unawaited(_reloadFavoritesView());
+    } else {
+      unawaited(_applyFilter());
+    }
   }
 
   void _setSort(String value) {
@@ -533,7 +537,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         unawaited(_openPlaybackHistory());
         break;
       case ProfileAction.favorites:
-        _showFavorites();
+        unawaited(_showFavorites());
         break;
       case ProfileAction.cache:
         unawaited(_openCacheSheet());
@@ -548,7 +552,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   /// 切换到「我的收藏」视图：清空其它筛选条件只保留收藏过滤。
-  void _showFavorites() {
+  Future<void> _showFavorites() async {
     _debounce?.cancel();
     _searchCtrl.clear();
     setState(() {
@@ -558,7 +562,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _selecting = false;
       _selectedIds.clear();
     });
-    unawaited(_applyFilter());
+    await _reloadFavoritesView();
+  }
+
+  /// 加载收藏视图的同时后台对账本地收藏与服务端曲库（曲库重命名会改变曲目 ID），
+  /// 对账完成且收藏有变化时重新加载列表，避免「收藏计数 2 但列表只有 1 首」。
+  Future<void> _reloadFavoritesView() async {
+    final sync = widget.controller.syncFavorites();
+    await _applyFilter();
+    if (!mounted || !_filter.favoritesOnly) return;
+    if (await sync && mounted && _filter.favoritesOnly) {
+      await _applyFilter();
+    }
   }
 
   Future<void> _openUpdateSheet() async {

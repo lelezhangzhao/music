@@ -65,6 +65,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/library/artists", s.userAuth(s.handleArtists))
 	mux.HandleFunc("POST /api/v1/library/tracks/tags", s.userAuth(s.handleUpdateTags))
 	mux.HandleFunc("DELETE /api/v1/library/tags", s.userAuth(s.handleDeleteTag))
+	mux.HandleFunc("GET /api/v1/library/favorites", s.userAuth(s.handleFavorites))
+	mux.HandleFunc("POST /api/v1/library/favorites", s.userAuth(s.handleSetFavorite))
 	mux.HandleFunc("POST /api/v1/recommend/daily", s.userAuth(s.handleDailyRecommend))
 	mux.HandleFunc("POST /api/v1/connect/session", s.userAuth(s.handleConnectSession))
 
@@ -425,6 +427,88 @@ func (s *Server) handleUpdateTags(w http.ResponseWriter, r *http.Request, user s
 		"tracks":  len(req.TrackIDs),
 		"added":   len(req.Add),
 		"removed": len(req.Remove),
+	})
+}
+
+func (s *Server) handleFavorites(w http.ResponseWriter, r *http.Request, user string) {
+	agentID, ok := s.resolveAgentID(r.URL.Query().Get("agent_id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "agent_unknown", "unknown agent")
+		return
+	}
+	tracks, err := s.store.ListFavorites(user, agentID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"favorites": tracks,
+		"total":     len(tracks),
+		"agent_id":  agentID,
+	})
+}
+
+type setFavoriteReq struct {
+	AgentID  string       `json:"agent_id"`
+	TrackID  string       `json:"track_id"`
+	Favorite *bool        `json:"favorite"`
+	Track    *store.Track `json:"track"`
+}
+
+func (s *Server) handleSetFavorite(w http.ResponseWriter, r *http.Request, user string) {
+	var req setFavoriteReq
+	if err := decodeJSON(w, r, &req, 64<<10); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	trackID := strings.TrimSpace(req.TrackID)
+	if trackID == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "track_id is required")
+		return
+	}
+	if len(trackID) > 256 {
+		writeErr(w, http.StatusBadRequest, "bad_request", "track_id is too long")
+		return
+	}
+	if req.Favorite == nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "favorite is required")
+		return
+	}
+	agentID, ok := s.resolveAgentID(req.AgentID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "agent_unknown", "unknown agent")
+		return
+	}
+	var err error
+	if *req.Favorite {
+		trackJSON := ""
+		if req.Track != nil {
+			track := *req.Track
+			track.ID = strings.TrimSpace(track.ID)
+			if track.ID != "" && track.ID != trackID {
+				writeErr(w, http.StatusBadRequest, "bad_request", "track.id must match track_id")
+				return
+			}
+			track.ID = trackID
+			raw, merr := json.Marshal(track)
+			if merr != nil {
+				writeErr(w, http.StatusInternalServerError, "encode_error", merr.Error())
+				return
+			}
+			trackJSON = string(raw)
+		}
+		err = s.store.AddFavorite(user, agentID, trackID, trackJSON)
+	} else {
+		err = s.store.RemoveFavorite(user, agentID, trackID)
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"track_id": trackID,
+		"favorite": *req.Favorite,
 	})
 }
 

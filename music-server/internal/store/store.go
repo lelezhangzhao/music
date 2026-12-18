@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -122,6 +123,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	if err := ensureFavoriteColumns(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate favorites schema: %w", err)
+	}
 	if _, err := db.Exec(indexes); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("init indexes: %w", err)
@@ -170,6 +175,14 @@ CREATE TABLE IF NOT EXISTS user_tags (
 	tag TEXT NOT NULL,
 	created_at INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (user_id, agent_id, track_id, tag)
+);
+CREATE TABLE IF NOT EXISTS user_favorites (
+	user_id TEXT NOT NULL,
+	agent_id TEXT NOT NULL,
+	track_id TEXT NOT NULL,
+	track_json TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (user_id, agent_id, track_id)
 );`
 
 const indexes = `
@@ -181,7 +194,8 @@ CREATE INDEX IF NOT EXISTS idx_tracks_ext ON tracks(agent_id, ext);
 CREATE INDEX IF NOT EXISTS idx_track_artists_name ON track_artists(agent_id, name);
 CREATE INDEX IF NOT EXISTS idx_track_artists_initial ON track_artists(agent_id, initial);
 CREATE INDEX IF NOT EXISTS idx_track_tags_tag ON track_tags(agent_id, tag);
-CREATE INDEX IF NOT EXISTS idx_user_tags_tag ON user_tags(user_id, agent_id, tag);`
+CREATE INDEX IF NOT EXISTS idx_user_tags_tag ON user_tags(user_id, agent_id, tag);
+CREATE INDEX IF NOT EXISTS idx_user_favorites_user ON user_favorites(user_id, agent_id, created_at);`
 
 func ensureTrackColumns(db *sql.DB) error {
 	rows, err := db.Query(`PRAGMA table_info(tracks)`)
@@ -219,6 +233,35 @@ func ensureTrackColumns(db *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+func ensureFavoriteColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(user_favorites)`)
+	if err != nil {
+		return err
+	}
+	hasTrackJSON := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "track_json" {
+			hasTrackJSON = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if hasTrackJSON {
+		return nil
+	}
+	_, err = db.Exec(`ALTER TABLE user_favorites ADD COLUMN track_json TEXT NOT NULL DEFAULT ''`)
+	return err
 }
 
 // InitialOf computes the A-Z index letter for an artist name.
@@ -1074,6 +1117,109 @@ func (s *Store) UpdateUserTags(userID, agentID string, trackIDs, add, remove []s
 	}
 	s.invalidateFacetsCache()
 	return nil
+}
+
+// AddFavorite 把曲目加入用户的收藏列表（幂等，保留首次收藏顺序）。
+// trackJSON 是曲目元数据快照；曲库中暂时缺失该曲目时用于回退展示，
+// 传入空串不会清除已有快照。
+func (s *Store) AddFavorite(userID, agentID, trackID, trackJSON string) error {
+	userID = strings.TrimSpace(userID)
+	agentID = strings.TrimSpace(agentID)
+	trackID = strings.TrimSpace(trackID)
+	trackJSON = strings.TrimSpace(trackJSON)
+	if userID == "" || agentID == "" || trackID == "" {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO user_favorites (user_id, agent_id, track_id, track_json, created_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(user_id, agent_id, track_id) DO UPDATE SET
+			track_json = CASE WHEN excluded.track_json <> '' THEN excluded.track_json ELSE user_favorites.track_json END`,
+		userID, agentID, trackID, trackJSON, time.Now().Unix(),
+	)
+	return err
+}
+
+// RemoveFavorite 从用户的收藏列表移除曲目。
+func (s *Store) RemoveFavorite(userID, agentID, trackID string) error {
+	userID = strings.TrimSpace(userID)
+	agentID = strings.TrimSpace(agentID)
+	trackID = strings.TrimSpace(trackID)
+	if userID == "" || agentID == "" || trackID == "" {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`DELETE FROM user_favorites WHERE user_id = ? AND agent_id = ? AND track_id = ?`,
+		userID, agentID, trackID,
+	)
+	return err
+}
+
+// ListFavorites 返回用户收藏的曲目（按收藏先后升序），并装配歌手/标签等子信息。
+// 曲库中仍存在的曲目以曲库数据为准；已缺失（曲库重建/重命名等）的曲目
+// 回退到收藏时保存的元数据快照，保证旧收藏 ID 可被客户端对账映射或恢复。
+func (s *Store) ListFavorites(userID, agentID string) ([]Track, error) {
+	out := make([]Track, 0)
+	userID = strings.TrimSpace(userID)
+	agentID = strings.TrimSpace(agentID)
+	if userID == "" || agentID == "" {
+		return out, nil
+	}
+	rows, err := s.db.Query(`SELECT f.track_id,
+		CASE WHEN t.id IS NULL THEN 0 ELSE 1 END,
+		COALESCE(t.rid,''), COALESCE(t.title,''), COALESCE(t.artist,''), COALESCE(t.album,''),
+		COALESCE(t.ext,''), COALESCE(t.size,0), COALESCE(t.mtime,0), COALESCE(t.duration,0),
+		COALESCE(t.lang,''), COALESCE(t.category,''), COALESCE(t.composer,''), COALESCE(t.genre,''), COALESCE(t.year,0),
+		COALESCE(f.track_json,'')
+		FROM user_favorites f
+		LEFT JOIN tracks t ON t.agent_id = f.agent_id AND t.id = f.track_id
+		WHERE f.user_id = ? AND f.agent_id = ?
+		ORDER BY f.created_at ASC, f.rowid ASC`, userID, agentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	catalogIdx := make([]int, 0, len(out))
+	catalogTracks := make([]Track, 0, len(out))
+	for rows.Next() {
+		var trackID string
+		var exists int
+		var t Track
+		var snapshot string
+		if err := rows.Scan(&trackID, &exists, &t.RID, &t.Title, &t.Artist, &t.Album, &t.Ext, &t.Size, &t.Mtime,
+			&t.Duration, &t.Lang, &t.Category, &t.Composer, &t.Genre, &t.Year, &snapshot); err != nil {
+			return nil, err
+		}
+		if exists == 1 {
+			t.ID = trackID
+			catalogIdx = append(catalogIdx, len(out))
+			catalogTracks = append(catalogTracks, t)
+			out = append(out, t)
+			continue
+		}
+		snap := Track{ID: trackID}
+		if strings.TrimSpace(snapshot) != "" {
+			var parsed Track
+			if err := json.Unmarshal([]byte(snapshot), &parsed); err == nil {
+				snap = parsed
+				// 曲目 ID 以收藏关系为准，避免快照内容被篡改/错配。
+				snap.ID = trackID
+			}
+		}
+		out = append(out, snap)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(catalogTracks) > 0 {
+		if err := s.attachChildren(agentID, userID, catalogTracks); err != nil {
+			return nil, err
+		}
+		for i, idx := range catalogIdx {
+			out[idx] = catalogTracks[i]
+		}
+	}
+	return out, nil
 }
 
 // DeleteUserTag removes a tag from all tracks owned by the user.

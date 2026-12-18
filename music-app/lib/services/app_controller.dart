@@ -13,6 +13,7 @@ import 'app_update_controller.dart';
 import 'audio_route.dart';
 import 'bluetooth_autoplay.dart';
 import 'connection_manager.dart';
+import 'favorites_sync.dart';
 import 'lyrics_controller.dart';
 import 'media/media_session.dart';
 import 'play_queue.dart';
@@ -22,7 +23,7 @@ import 'poweramp_playlist.dart';
 import 'poweramp_playlist_writer.dart';
 import 'stream_keepalive.dart';
 
-/// 应用级状态：登录会话、连接管理器、流代理、播放器与本地收藏。
+/// 应用级状态：登录会话、连接管理器、流代理、播放器与收藏（本地缓存 + 服务端同步）。
 class AppController extends ChangeNotifier {
   AppController({this.mediaSession});
 
@@ -43,6 +44,7 @@ class AppController extends ChangeNotifier {
   LyricsRepository? lyricsRepository;
   AudioCache? audioCache;
   AppUpdateController? _update;
+  FavoritesSyncController? _favoritesSyncController;
   int sessionKey = 0;
 
   /// 本地播放记录（设备级，登录/退出不重建）。
@@ -57,6 +59,8 @@ class AppController extends ChangeNotifier {
   Future<PowerampPlaylistResult>? _powerampExport;
   BluetoothPlaybackCoordinator? _bluetoothCoordinator;
   int _powerampEpoch = 0;
+  int _sessionEpoch = 0;
+  Future<bool>? _favoritesReconcile;
   DateTime? _lastPowerampRefreshAttempt;
   DateTime? _streamNotFoundRefreshAt;
   Timer? _powerampRetryTimer;
@@ -193,7 +197,17 @@ class AppController extends ChangeNotifier {
     username = user;
     serverUrl = client.baseUrl;
     sessionKey++;
-    _loadFavorites(client.baseUrl, user);
+    final favoritesSync = FavoritesSyncController(
+      prefs: _prefs,
+      baseUrl: client.baseUrl,
+      user: user,
+      favorites: favorites,
+      remote: client,
+      onChanged: _notify,
+      migrateLegacy: (local) => _reconcileLocalFavorites(client, local),
+    );
+    _favoritesSyncController = favoritesSync;
+    await favoritesSync.start();
 
     final manager = ConnectionManager(api: client);
     final streamProxy = createStreamProxy(cache: audioCache);
@@ -252,6 +266,19 @@ class AppController extends ChangeNotifier {
       debugPrint('[poweramp] proxy start error: $e');
     }));
     _notify();
+    // 登录/恢复会话后：先对账本地收藏（曲库重命名会改变曲目 ID），
+    // 再与服务端双向同步。
+    unawaited(_bootstrapFavorites());
+  }
+
+  /// 启动收藏同步：先对账本地旧收藏，再上传待办并拉取服务端收藏。
+  Future<void> _bootstrapFavorites() async {
+    final sync = _favoritesSyncController;
+    final client = api;
+    if (_disposed || sync == null || client == null) return;
+    await syncFavorites();
+    if (_disposed || _favoritesSyncController != sync || api != client) return;
+    await sync.syncNow();
   }
 
   /// 等待流代理就绪（登录后调用）。
@@ -667,25 +694,6 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  void _loadFavorites(String baseUrl, String user) {
-    favorites.clear();
-    final raw = _prefs?.getString(_favoritesKey(baseUrl, user));
-    if (raw == null || raw.isEmpty) return;
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is List) {
-        for (final item in decoded) {
-          if (item is Map) {
-            final track = Track.fromJson(item.cast<String, dynamic>());
-            if (track.id.isNotEmpty) favorites[track.id] = track;
-          }
-        }
-      }
-    } catch (_) {
-      // 忽略损坏的本地收藏数据
-    }
-  }
-
   String _favoritesKey(String baseUrl, String user) =>
       'favorites::$baseUrl::$user';
 
@@ -711,6 +719,11 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> toggleFavorite(Track track) async {
+    final sync = _favoritesSyncController;
+    if (sync != null) {
+      await sync.toggle(track);
+      return;
+    }
     if (favorites.containsKey(track.id)) {
       favorites.remove(track.id);
     } else {
@@ -727,8 +740,118 @@ class AppController extends ChangeNotifier {
     _notify();
   }
 
+  /// 用服务端当前曲库对账本地收藏（幂等、并发去重），返回收藏是否发生变化。
+  ///
+  /// 曲库重命名/重建元数据后曲目 ID 会变化，本地旧的收藏 ID 在服务端查不到，
+  /// 导致收藏计数与收藏列表数量不一致。对账会把失配收藏映射到新曲目 ID 并
+  /// 移除已不存在的收藏；任一步网络失败则保留原收藏，不做破坏性更新。
+  Future<bool> syncFavorites() {
+    final running = _favoritesReconcile;
+    if (running != null) return running;
+    late final Future<bool> future;
+    future = _syncFavoritesInternal().whenComplete(() {
+      if (identical(_favoritesReconcile, future)) _favoritesReconcile = null;
+    });
+    _favoritesReconcile = future;
+    return future;
+  }
+
+  Future<bool> _syncFavoritesInternal() async {
+    if (_disposed || api == null) return false;
+    final client = api;
+    if (client == null || favorites.isEmpty) return false;
+    final epoch = _sessionEpoch;
+    bool canceled() => _disposed || epoch != _sessionEpoch || api != client;
+    final snapshot = Map<String, Track>.of(favorites);
+    try {
+      final result = await reconcileFavorites(
+        favorites: snapshot,
+        fetchByIds: (ids, limit, offset) => client.tracks(
+          filterQuery: {'ids': ids.join(',')},
+          limit: limit,
+          offset: offset,
+        ),
+        search: (query) =>
+            client.tracks(filterQuery: {'q': query}, limit: 100),
+        isCanceled: canceled,
+      );
+      if (canceled() || !result.changed) return false;
+      // 对账期间用户手动增删了收藏：放弃本次结果，避免覆盖用户操作。
+      if (!_favoritesEqual(favorites, snapshot)) return false;
+      final sync = _favoritesSyncController;
+      if (sync != null) {
+        // 同步控制器会持久化本地缓存并记录待同步差异（旧 ID 删除/新 ID 添加）。
+        await sync.applyReconciled(result.favorites);
+      } else {
+        favorites
+          ..clear()
+          ..addAll(result.favorites);
+        try {
+          await _prefs?.setString(
+            _favoritesKey(client.baseUrl, username ?? ''),
+            jsonEncode(favorites.values.map((t) => t.toJson()).toList()),
+          );
+        } catch (_) {}
+        _notify();
+      }
+      debugPrint(
+        '[favorites] synced: remapped=${result.remapped} '
+        'removed=${result.removed} refreshed=${result.refreshed}',
+      );
+      return true;
+    } catch (e) {
+      debugPrint('[favorites] sync failed: $e');
+      return false;
+    }
+  }
+
+  /// 用当前会话的客户端对账本地旧收藏，供 FavoritesSyncController 在迁移/运行期调用。
+  Future<Map<String, Track>?> _reconcileLocalFavorites(
+    ApiClient client,
+    Map<String, Track> local,
+  ) async {
+    if (_disposed || local.isEmpty) return local;
+    final epoch = _sessionEpoch;
+    bool canceled() => _disposed || epoch != _sessionEpoch || api != client;
+    final result = await reconcileFavorites(
+      favorites: local,
+      fetchByIds: (ids, limit, offset) => client.tracks(
+        filterQuery: {'ids': ids.join(',')},
+        limit: limit,
+        offset: offset,
+      ),
+      search: (query) => client.tracks(filterQuery: {'q': query}, limit: 100),
+      isCanceled: canceled,
+    );
+    if (canceled()) return null;
+    if (result.changed) {
+      debugPrint(
+        '[favorites] reconciled: remapped=${result.remapped} '
+        'removed=${result.removed} refreshed=${result.refreshed}',
+      );
+    }
+    return result.favorites;
+  }
+
+  bool _favoritesEqual(Map<String, Track> a, Map<String, Track> b) {
+    if (a.length != b.length) return false;
+    for (final entry in a.entries) {
+      final other = b[entry.key];
+      if (other == null) return false;
+      if (jsonEncode(entry.value.toJson()) != jsonEncode(other.toJson())) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   Future<void> _disposeSession() async {
     _powerampEpoch++;
+    _sessionEpoch++;
+    _favoritesReconcile = null;
+    final oldFavoritesSync = _favoritesSyncController;
+    _favoritesSyncController = null;
+    oldFavoritesSync?.dispose();
     _powerampExport = null;
     _powerampRefreshToken = null;
     _cancelPowerampRetryTimer();

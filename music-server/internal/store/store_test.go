@@ -252,6 +252,119 @@ func TestRecommendPool(t *testing.T) {
 	}
 }
 
+func TestFavoritesCRUDAndOrdering(t *testing.T) {
+	s := newTestStore(t)
+	mustSync(t, s, "agent-1", true, []Track{
+		{ID: "a", Title: "A", Artist: "歌手", Ext: "flac", Artists: []string{"甲"}, Tags: []string{"流行"}},
+		{ID: "b", Title: "B", Artist: "歌手", Ext: "mp3"},
+	}, nil)
+	mustSync(t, s, "agent-2", true, []Track{
+		{ID: "x", Title: "X", Artist: "歌手", Ext: "mp3"},
+	}, nil)
+
+	snapshotA := `{"id":"a","title":"A快照","artist":"快照歌手","ext":"flac","size":123,"mtime":456,"artists":["甲"]}`
+	if err := s.AddFavorite("u1", "agent-1", "a", snapshotA); err != nil {
+		t.Fatalf("add a: %v", err)
+	}
+	if err := s.AddFavorite("u1", "agent-1", "b", ""); err != nil {
+		t.Fatalf("add b: %v", err)
+	}
+	// 重复收藏幂等，顺序不变；空快照不覆盖已保存的快照。
+	if err := s.AddFavorite("u1", "agent-1", "a", ""); err != nil {
+		t.Fatalf("add a again: %v", err)
+	}
+	if err := s.UpdateUserTags("u1", "agent-1", []string{"a"}, []string{"红心"}, nil); err != nil {
+		t.Fatalf("update user tags: %v", err)
+	}
+
+	list, err := s.ListFavorites("u1", "agent-1")
+	if err != nil {
+		t.Fatalf("list favorites: %v", err)
+	}
+	if len(list) != 2 || list[0].ID != "a" || list[1].ID != "b" {
+		t.Fatalf("favorites = %+v, want [a b]", list)
+	}
+	// 曲目仍在曲库时以曲库数据为准，并装配子信息。
+	if list[0].Title != "A" || !reflect.DeepEqual(list[0].Artists, []string{"甲"}) ||
+		!reflect.DeepEqual(list[0].Tags, []string{"流行"}) || !reflect.DeepEqual(list[0].UserTags, []string{"红心"}) {
+		t.Fatalf("track a children not assembled: %+v", list[0])
+	}
+
+	// 损坏的快照回退为仅含 ID 的最小曲目。
+	if err := s.AddFavorite("u3", "agent-1", "ghost", "not-json"); err != nil {
+		t.Fatalf("add ghost: %v", err)
+	}
+	ghost, err := s.ListFavorites("u3", "agent-1")
+	if err != nil || len(ghost) != 1 || ghost[0].ID != "ghost" || ghost[0].Title != "" || ghost[0].Ext != "" {
+		t.Fatalf("ghost favorite = %+v, err=%v, want minimal ghost track", ghost, err)
+	}
+
+	// 用户与 agent 隔离。
+	empty, err := s.ListFavorites("u2", "agent-1")
+	if err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("u2 favorites = %#v, err=%v, want empty non-nil", empty, err)
+	}
+	if err := s.AddFavorite("u1", "agent-2", "x", ""); err != nil {
+		t.Fatalf("add x agent-2: %v", err)
+	}
+	other, err := s.ListFavorites("u1", "agent-2")
+	if err != nil || len(other) != 1 || other[0].ID != "x" {
+		t.Fatalf("agent-2 favorites = %+v, err=%v, want [x]", other, err)
+	}
+
+	// 曲库 reset 不会清空收藏；暂时缺失的曲目回退到快照，顺序保持不变。
+	mustSync(t, s, "agent-1", true, []Track{
+		{ID: "b", Title: "B", Artist: "歌手", Ext: "mp3"},
+	}, nil)
+	missing, err := s.ListFavorites("u1", "agent-1")
+	if err != nil || len(missing) != 2 || missing[0].ID != "a" || missing[1].ID != "b" {
+		t.Fatalf("favorites with missing track = %+v, err=%v, want [a b]", missing, err)
+	}
+	if missing[0].Title != "A快照" || missing[0].Artist != "快照歌手" || missing[0].Ext != "flac" ||
+		missing[0].Size != 123 || missing[0].Mtime != 456 || !reflect.DeepEqual(missing[0].Artists, []string{"甲"}) {
+		t.Fatalf("missing track snapshot fallback = %+v", missing[0])
+	}
+	// 曲目恢复到曲库后重新以曲库数据与子信息为准。
+	mustSync(t, s, "agent-1", true, []Track{
+		{ID: "b", Title: "B", Artist: "歌手", Ext: "mp3"},
+		{ID: "a", Title: "A", Artist: "歌手", Ext: "flac", Artists: []string{"甲"}, Tags: []string{"流行"}},
+	}, nil)
+	if err := s.UpdateUserTags("u1", "agent-1", []string{"a"}, []string{"红心"}, nil); err != nil {
+		t.Fatalf("update user tags again: %v", err)
+	}
+	restored, err := s.ListFavorites("u1", "agent-1")
+	if err != nil || len(restored) != 2 || restored[0].ID != "a" || restored[1].ID != "b" {
+		t.Fatalf("favorites after restore = %+v, err=%v, want [a b]", restored, err)
+	}
+	if restored[0].Title != "A" || !reflect.DeepEqual(restored[0].Artists, []string{"甲"}) ||
+		!reflect.DeepEqual(restored[0].Tags, []string{"流行"}) || !reflect.DeepEqual(restored[0].UserTags, []string{"红心"}) {
+		t.Fatalf("restored track a not refreshed from catalog: %+v", restored[0])
+	}
+
+	// 非空快照可更新；收藏顺序仍保持首次收藏时间。
+	if err := s.AddFavorite("u1", "agent-1", "a", `{"id":"a","title":"A新快照","ext":"flac","size":789,"mtime":1011}`); err != nil {
+		t.Fatalf("update snapshot: %v", err)
+	}
+	mustSync(t, s, "agent-1", true, []Track{
+		{ID: "b", Title: "B", Artist: "歌手", Ext: "mp3"},
+	}, nil)
+	updated, err := s.ListFavorites("u1", "agent-1")
+	if err != nil || len(updated) != 2 || updated[0].ID != "a" || updated[1].ID != "b" {
+		t.Fatalf("favorites after snapshot update = %+v, err=%v, want [a b]", updated, err)
+	}
+	if updated[0].Title != "A新快照" || updated[0].Size != 789 || updated[0].Mtime != 1011 {
+		t.Fatalf("updated snapshot = %+v", updated[0])
+	}
+
+	if err := s.RemoveFavorite("u1", "agent-1", "a"); err != nil {
+		t.Fatalf("remove a: %v", err)
+	}
+	remaining, err := s.ListFavorites("u1", "agent-1")
+	if err != nil || len(remaining) != 1 || remaining[0].ID != "b" {
+		t.Fatalf("favorites after remove = %+v, err=%v, want [b]", remaining, err)
+	}
+}
+
 func TestApplySyncCleansOrphanUserTags(t *testing.T) {
 	s := newTestStore(t)
 	mustSync(t, s, "agent-1", true, []Track{
