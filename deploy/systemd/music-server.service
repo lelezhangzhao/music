@@ -15,6 +15,9 @@ LimitNOFILE=65536
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
+# ProtectSystem=strict 下系统 /tmp 为只读，SQLite 大结果排序溢出需临时文件，
+# 启用私有可写 /tmp 避免 disk I/O error (SQLITE_IOERR_GETTEMPPATH)。
+PrivateTmp=true
 ReadWritePaths=/var/lib/music-server
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 
