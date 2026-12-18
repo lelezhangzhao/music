@@ -23,6 +23,7 @@ import (
 
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to config file")
+	migrateOnly := flag.Bool("migrate", false, "normalize library, enrich missing metadata and exit")
 	flag.Parse()
 
 	cfg, err := config.Load(*configPath)
@@ -38,10 +39,43 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if *migrateOnly {
+		if _, err := lib.Scan(); err != nil {
+			log.Fatalf("migrate scan: %v", err)
+		}
+		for {
+			n, err := lib.EnrichMissing(ctx, 0)
+			if err != nil {
+				log.Fatalf("enrich: %v", err)
+			}
+			if n == 0 {
+				break
+			}
+			res, err := lib.Scan()
+			if err != nil {
+				log.Fatalf("migrate scan: %v", err)
+			}
+			log.Printf("migrate scan: +%d ~%d -%d total=%d",
+				len(res.Added), len(res.Updated), len(res.Removed), lib.Count())
+		}
+		if _, err := lib.Scan(); err != nil {
+			log.Fatalf("migrate final scan: %v", err)
+		}
+		log.Printf("migrate done: tracks=%d", lib.Count())
+		return
+	}
+
 	ctrl := control.New(cfg.ServerURL, cfg.AgentID, cfg.AgentToken)
 	syncer := newSyncer(ctrl, lib)
 
 	var scanMu sync.Mutex
+	enrichCh := make(chan struct{}, 1)
+	triggerEnrich := func() {
+		select {
+		case enrichCh <- struct{}{}:
+		default:
+		}
+	}
 	scan := func(label string) {
 		scanMu.Lock()
 		defer scanMu.Unlock()
@@ -57,6 +91,9 @@ func main() {
 		if syncer != nil {
 			syncer.applyDelta(res)
 		}
+		if lib.MissingMetaCount() > 0 {
+			triggerEnrich()
+		}
 	}
 
 	scan("initial")
@@ -69,6 +106,41 @@ func main() {
 		lyrics.NewLRCLIBProvider(time.Duration(cfg.LyricsFetchIntervalMs)*time.Millisecond),
 	)
 	go lyricsService.Run(ctx)
+
+	// Background metadata enrichment: fills missing artists/titles for newly
+	// downloaded tracks from online catalogs, then triggers a rescan.
+	go func() {
+		runEnrich := func() {
+			for ctx.Err() == nil {
+				n, err := lib.EnrichMissing(ctx, 50)
+				if err != nil {
+					if ctx.Err() == nil {
+						log.Printf("enrich failed: %v", err)
+					}
+					return
+				}
+				if n == 0 {
+					return
+				}
+				scan("enrich")
+			}
+		}
+		timer := time.NewTimer(20 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-enrichCh:
+				runEnrich()
+			case <-timer.C:
+				if lib.MissingMetaCount() > 0 {
+					runEnrich()
+				}
+				timer.Reset(2 * time.Minute)
+			}
+		}
+	}()
 
 	streamHandler := stream.New(lib)
 	mux := http.NewServeMux()

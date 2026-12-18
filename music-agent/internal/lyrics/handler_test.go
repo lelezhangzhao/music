@@ -27,7 +27,7 @@ type testEnv struct {
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "1_王峰 - 红唇.mp3"), []byte("not audio"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "1_红唇 - 王峰.mp3"), []byte("not audio"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	lib, err := library.Open(root, filepath.Join(t.TempDir(), "library.db"), "")
@@ -275,7 +275,7 @@ func TestHandlerBatch(t *testing.T) {
 func TestServiceLocalSidecarAndProviderError(t *testing.T) {
 	env := newTestEnv(t)
 	root := env.root
-	if err := os.WriteFile(filepath.Join(root, "1_王峰 - 红唇.lrc"), []byte("[00:01.00]旁白歌词"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "1_红唇 - 王峰.lrc"), []byte("[00:01.00]旁白歌词"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	rec, err := env.service.Ensure(context.Background(), env.id, false)
@@ -290,7 +290,7 @@ func TestServiceLocalSidecarAndProviderError(t *testing.T) {
 	}
 
 	// Remove sidecar so the failing provider is hit.
-	if err := os.Remove(filepath.Join(root, "1_王峰 - 红唇.lrc")); err != nil {
+	if err := os.Remove(filepath.Join(root, "1_红唇 - 王峰.lrc")); err != nil {
 		t.Fatal(err)
 	}
 	if err := env.store.Delete(context.Background(), env.id); err != nil {

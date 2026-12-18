@@ -5,10 +5,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"unicode"
 
 	"github.com/dhowden/tag"
-	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 var (
@@ -60,12 +58,13 @@ func ParseFilename(name string) (title, artist string) {
 }
 
 type embeddedTags struct {
-	Title    string
-	Artist   string
-	Album    string
-	Composer string
-	Genre    string
-	Year     int
+	Title       string
+	Artist      string
+	Album       string
+	AlbumArtist string
+	Composer    string
+	Genre       string
+	Year        int
 }
 
 func readAllTags(path string) embeddedTags {
@@ -82,6 +81,7 @@ func readAllTags(path string) embeddedTags {
 	out.Title = strings.TrimSpace(fixTagText(m.Title()))
 	out.Artist = strings.TrimSpace(fixTagText(m.Artist()))
 	out.Album = cleanAlbum(fixTagText(m.Album()))
+	out.AlbumArtist = strings.TrimSpace(fixTagText(m.AlbumArtist()))
 	out.Composer = strings.TrimSpace(fixTagText(m.Composer()))
 	out.Genre = cleanGenre(fixTagText(m.Genre()))
 	out.Year = m.Year()
@@ -94,42 +94,7 @@ func readAllTags(path string) embeddedTags {
 // fixTagText repairs common mojibake where GBK bytes were decoded as Latin-1
 // by the tag reader (e.g. "¿¨Â·Àï" -> "卡路里").
 func fixTagText(s string) string {
-	if s == "" {
-		return s
-	}
-	runes := []rune(s)
-	nonASCII := 0
-	for _, r := range runes {
-		if r < 0x80 {
-			continue
-		}
-		if r > 0xFF {
-			return s
-		}
-		nonASCII++
-	}
-	if nonASCII < 2 || nonASCII*3 < len(runes) {
-		return s
-	}
-	raw := make([]byte, 0, len(runes))
-	for _, r := range runes {
-		raw = append(raw, byte(r))
-	}
-	decoded, err := simplifiedchinese.GB18030.NewDecoder().Bytes(raw)
-	if err != nil {
-		return s
-	}
-	out := string(decoded)
-	cjk := 0
-	for _, r := range out {
-		if unicode.Is(unicode.Han, r) {
-			cjk++
-		}
-	}
-	if cjk < 1 {
-		return s
-	}
-	return out
+	return fixMojibake(s)
 }
 
 var junkGenres = map[string]bool{
@@ -165,32 +130,6 @@ func cleanGenre(raw string) string {
 		return ""
 	}
 	return g
-}
-
-var junkAlbums = map[string]bool{
-	"": true, "kuwo": true, "kugou": true, "qqmusic": true, "netease": true,
-	"unknown": true, "none": true, "null": true, "空": true, "未知": true,
-	"未知专辑": true, "未知唱片": true,
-}
-
-func cleanAlbum(raw string) string {
-	a := strings.TrimSpace(raw)
-	if a == "" {
-		return ""
-	}
-	low := strings.ToLower(a)
-	if junkAlbums[low] {
-		return ""
-	}
-	if strings.Contains(low, "公众号") || strings.Contains(low, "kuwo") ||
-		strings.Contains(low, "酷我") || strings.Contains(low, "kugou") ||
-		strings.Contains(low, "酷狗") {
-		return ""
-	}
-	if len([]rune(a)) > 60 {
-		return ""
-	}
-	return a
 }
 
 // splitArtists splits combined artist strings such as "A&B" / "A, B" / "A feat. B"

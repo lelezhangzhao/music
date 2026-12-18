@@ -26,12 +26,18 @@ func TestFilenameAndFolderRID(t *testing.T) {
 }
 
 func TestBuildTrackFolderMetaOnlyInheritsLangCategory(t *testing.T) {
-	l := &Library{meta: map[string]ExcelMeta{
-		"60272": {Title: "张碧晨合集", Artist: "合集歌手", Lang: "华 语", Category: "无损专区"},
-		"61163": {Title: "U盘车载合集", Artist: "音乐合集", Lang: "华语", Category: "华语"},
-		"62935": {Title: "He's a Pirate - Klaus Badelt.mp3", Artist: "Klaus Badelt", Lang: "英语", Category: "欧美"},
-		"3105":  {Title: "He's a Pirate", Artist: "Klaus Badelt", Lang: "英语", Category: "欧美"},
-	}}
+	l := &Library{
+		meta: map[string]ExcelMeta{
+			"60272": {RawTitle: "张碧晨合集", RawStem: "张碧晨合集", RawArtist: "合集歌手", Lang: "华 语", Category: "无损专区"},
+			"61163": {RawTitle: "U盘车载合集", RawStem: "U盘车载合集", RawArtist: "音乐合集", Lang: "华语", Category: "华语"},
+			"62935": {RawTitle: "He's a Pirate - Klaus Badelt.mp3", RawStem: "He's a Pirate - Klaus Badelt", RawArtist: "Klaus Badelt", Lang: "英语", Category: "欧美"},
+			"3105":  {RawTitle: "He's a Pirate", RawStem: "He's a Pirate", RawArtist: "Klaus Badelt", Lang: "英语", Category: "欧美"},
+		},
+		folders: map[string]folderInfo{
+			"60272_专辑": {Orient: "left", SingleSong: false, UniformBad: map[string]bool{}, MetaArtist: ""},
+			"61163":    {Orient: "left", SingleSong: false, UniformBad: map[string]bool{}, MetaArtist: ""},
+		},
+	}
 
 	albumTrack := l.buildTrack("a", "60272_专辑/It's Love.wav", "/nonexistent/It's Love.wav", "wav", 1, 1)
 	if albumTrack.Title != "It's Love" {
@@ -57,23 +63,28 @@ func TestBuildTrackFolderMetaOnlyInheritsLangCategory(t *testing.T) {
 
 	fileMetaTrack := l.buildTrack("c", "62935/3105_He's a Pirate.flac", "/nonexistent/3105_He's a Pirate.flac", "flac", 1, 1)
 	if fileMetaTrack.Title != "He's a Pirate" || fileMetaTrack.Artist != "Klaus Badelt" {
-		t.Errorf("file meta not applied: title=%q artist=%q", fileMetaTrack.Title, fileMetaTrack.Artist)
+		t.Errorf("folder meta not applied: title=%q artist=%q", fileMetaTrack.Title, fileMetaTrack.Artist)
 	}
 	if fileMetaTrack.Lang != LangEnglish || fileMetaTrack.Category != "欧美" {
-		t.Errorf("file meta lang/category wrong: %q/%q", fileMetaTrack.Lang, fileMetaTrack.Category)
+		t.Errorf("folder meta lang/category wrong: %q/%q", fileMetaTrack.Lang, fileMetaTrack.Category)
 	}
 }
 
-func TestBuildTrackFallsBackToFolderMetaWhenFileIDMissing(t *testing.T) {
-	l := &Library{meta: map[string]ExcelMeta{
-		"62935": {Title: "He's a Pirate - Klaus Badelt.mp3", Artist: "Klaus Badelt", Lang: "英语", Category: "欧美"},
-	}}
+func TestBuildTrackSingleSongFolderMetaReliable(t *testing.T) {
+	l := &Library{
+		meta: map[string]ExcelMeta{
+			"62935": {RawTitle: "He's a Pirate - Klaus Badelt.mp3", RawStem: "He's a Pirate - Klaus Badelt", RawArtist: "Klaus Badelt", Lang: "英语", Category: "欧美"},
+		},
+	}
 	tr := l.buildTrack("x", "62935/99999_Some Song.flac", "/nonexistent/99999_Some Song.flac", "flac", 1, 1)
-	if tr.Title != "Some Song" {
-		t.Errorf("title=%q, want Some Song", tr.Title)
+	if tr.Title != "He's a Pirate" || tr.Artist != "Klaus Badelt" {
+		t.Errorf("title/artist=%q/%q, want He's a Pirate/Klaus Badelt", tr.Title, tr.Artist)
 	}
 	if tr.Lang != LangEnglish || tr.Category != "欧美" {
 		t.Errorf("lang/category=%q/%q, want 英语/欧美", tr.Lang, tr.Category)
+	}
+	if tr.RID != "62935" {
+		t.Errorf("rid=%q, want 62935", tr.RID)
 	}
 }
 
@@ -134,6 +145,7 @@ func TestFixTagText(t *testing.T) {
 		"Café":         "Café",
 		"卡路里":          "卡路里",
 		"Plain Title":  "Plain Title",
+		"Se駉rita":      "Señorita",
 	}
 	for in, want := range cases {
 		if got := fixTagText(in); got != want {

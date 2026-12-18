@@ -11,10 +11,11 @@ import (
 )
 
 type ExcelMeta struct {
-	Title    string
-	Artist   string
-	Lang     string
-	Category string
+	RawTitle  string
+	RawStem   string
+	RawArtist string
+	Lang      string
+	Category  string
 }
 
 type xlsxRow struct {
@@ -100,11 +101,16 @@ func LoadExcelMeta(path string) (map[string]ExcelMeta, error) {
 			continue
 		}
 		artist = strings.TrimSpace(artist)
-		title = cleanExcelTitle(title, artist)
-		if title == "" && artist == "" {
+		rawTitle := strings.TrimSpace(title)
+		rawStem := cleanTitle(strings.TrimSpace(excelExtRe.ReplaceAllString(rawTitle, "")))
+		rawArtist := cleanArtist(artist, true)
+		if rawStem == "" && rawArtist == "" {
 			continue
 		}
-		out[id] = ExcelMeta{Title: title, Artist: artist, Lang: lang, Category: category}
+		out[id] = ExcelMeta{
+			RawTitle: rawTitle, RawStem: rawStem, RawArtist: rawArtist,
+			Lang: lang, Category: category,
+		}
 	}
 	return out, nil
 }

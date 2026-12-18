@@ -9,9 +9,11 @@ import (
 	"io/fs"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,7 +27,7 @@ const schemaVersion = "3"
 
 // trackBuildVersion is bumped whenever buildTrack output changes so that the
 // next Scan rebuilds metadata from files without wiping the tracks table.
-const trackBuildVersion = "5"
+const trackBuildVersion = "6"
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tracks (
@@ -64,7 +66,30 @@ CREATE TABLE IF NOT EXISTS lyrics (
 	checked_at INTEGER NOT NULL DEFAULT 0,
 	last_error TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS idx_lyrics_status ON lyrics(status);`
+CREATE INDEX IF NOT EXISTS idx_lyrics_status ON lyrics(status);
+CREATE TABLE IF NOT EXISTS track_overrides (
+	rel_path TEXT PRIMARY KEY,
+	title TEXT NOT NULL DEFAULT '',
+	artist TEXT NOT NULL DEFAULT '',
+	source TEXT NOT NULL DEFAULT '',
+	size INTEGER NOT NULL DEFAULT 0,
+	mtime INTEGER NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS enrich_misses (
+	rel_path TEXT PRIMARY KEY,
+	size INTEGER NOT NULL DEFAULT 0,
+	mtime INTEGER NOT NULL DEFAULT 0,
+	checked_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS folder_meta (
+	top TEXT PRIMARY KEY,
+	orient TEXT NOT NULL DEFAULT '',
+	single_song INTEGER NOT NULL DEFAULT 0,
+	uniform_bad TEXT NOT NULL DEFAULT '',
+	meta_artist TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL DEFAULT 0
+);`
 
 var supportedExt = map[string]bool{
 	"mp3": true, "flac": true, "wav": true, "aac": true, "m4a": true, "ogg": true,
@@ -80,14 +105,28 @@ func (r ScanResult) Empty() bool {
 	return len(r.Added) == 0 && len(r.Updated) == 0 && len(r.Removed) == 0
 }
 
+type overrideRow struct {
+	RelPath   string
+	Title     string
+	Artist    string
+	Source    string
+	Size      int64
+	Mtime     int64
+	UpdatedAt int64
+}
+
 type Library struct {
 	root    string
 	db      *sql.DB
 	meta    map[string]ExcelMeta
+	scanMu  sync.Mutex
 	mu      sync.RWMutex
 	tracks  map[string]model.Track
 	rels    map[string]string
 	version atomic.Int64
+
+	overrides map[string]overrideRow
+	folders   map[string]folderInfo
 }
 
 func Open(root, dbPath, excelPath string) (*Library, error) {
@@ -118,11 +157,13 @@ func Open(root, dbPath, excelPath string) (*Library, error) {
 	}
 
 	l := &Library{
-		root:   root,
-		db:     db,
-		meta:   map[string]ExcelMeta{},
-		tracks: map[string]model.Track{},
-		rels:   map[string]string{},
+		root:      root,
+		db:        db,
+		meta:      map[string]ExcelMeta{},
+		tracks:    map[string]model.Track{},
+		rels:      map[string]string{},
+		overrides: map[string]overrideRow{},
+		folders:   map[string]folderInfo{},
 	}
 	l.version.Store(1)
 
@@ -139,7 +180,12 @@ func Open(root, dbPath, excelPath string) (*Library, error) {
 		db.Close()
 		return nil, err
 	}
-	log.Printf("library: loaded %d tracks from db", len(l.tracks))
+	if err := l.loadOverridesAndFolders(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	log.Printf("library: loaded %d tracks from db (%d overrides, %d folders)",
+		len(l.tracks), len(l.overrides), len(l.folders))
 	return l, nil
 }
 
@@ -224,6 +270,52 @@ func (l *Library) loadDB() error {
 	return rows.Err()
 }
 
+func (l *Library) loadOverridesAndFolders() error {
+	rows, err := l.db.Query(`SELECT rel_path, title, artist, source, size, mtime, updated_at FROM track_overrides`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var ov overrideRow
+		if err := rows.Scan(&ov.RelPath, &ov.Title, &ov.Artist, &ov.Source, &ov.Size, &ov.Mtime, &ov.UpdatedAt); err != nil {
+			rows.Close()
+			return err
+		}
+		l.overrides[ov.RelPath] = ov
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	rows, err = l.db.Query(`SELECT top, orient, single_song, uniform_bad, meta_artist FROM folder_meta`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var top, orient, ubJSON, metaArtist string
+		var single int
+		if err := rows.Scan(&top, &orient, &single, &ubJSON, &metaArtist); err != nil {
+			return err
+		}
+		fi := folderInfo{
+			Orient:     orient,
+			SingleSong: single != 0,
+			UniformBad: map[string]bool{},
+			MetaArtist: metaArtist,
+		}
+		if strings.TrimSpace(ubJSON) != "" {
+			var list []string
+			if err := json.Unmarshal([]byte(ubJSON), &list); err == nil {
+				for _, k := range list {
+					fi.UniformBad[k] = true
+				}
+			}
+		}
+		l.folders[top] = fi
+	}
+	return rows.Err()
+}
+
 func marshalStrings(v []string) string {
 	if len(v) == 0 {
 		return ""
@@ -279,28 +371,51 @@ func (l *Library) markBuildVersion() error {
 	return err
 }
 
-// Scan walks the library directory, updates metadata/SQLite and returns the diff.
+type scanFile struct {
+	rel     string
+	abs     string
+	size    int64
+	mtime   int64
+	ext     string // lowercase extension without dot
+	origExt string // extension with dot, original case
+	base    string
+	nested  bool
+	top     string
+	dir     string // slash-separated parent dir ("" for top-level)
+}
+
+type scanWork struct {
+	f        *scanFile
+	reusable bool
+	old      model.Track
+	oldRel   string
+	tags     embeddedTags
+	title    string
+	artist   string
+	src      string
+	ov       *overrideRow
+	finalRel string
+}
+
+// Scan walks the library directory, normalizes metadata, renames files to the
+// canonical "歌名 - 歌手" format, updates SQLite and returns the diff.
 func (l *Library) Scan() (ScanResult, error) {
+	l.scanMu.Lock()
+	defer l.scanMu.Unlock()
+
 	forceRebuild := l.needsRebuild()
 	if forceRebuild {
 		log.Printf("library: build version outdated, rebuilding metadata for all tracks")
 	}
-	type fileInfo struct {
-		rel   string
-		abs   string
-		size  int64
-		mtime int64
-		ext   string
-	}
-	var files []fileInfo
-	err := filepath.WalkDir(l.root, func(path string, d fs.DirEntry, err error) error {
+	var files []*scanFile
+	err := filepath.WalkDir(l.root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if path == l.root {
+		if p == l.root {
 			return nil
 		}
-		rel, relErr := filepath.Rel(l.root, path)
+		rel, relErr := filepath.Rel(l.root, p)
 		if relErr != nil {
 			return nil
 		}
@@ -330,36 +445,213 @@ func (l *Library) Scan() (ScanResult, error) {
 		if infoErr != nil {
 			return nil
 		}
-		files = append(files, fileInfo{
-			rel: rel, abs: path, size: info.Size(), mtime: info.ModTime().Unix(), ext: ext,
-		})
+		base := path.Base(rel)
+		sf := &scanFile{
+			rel: rel, abs: p, size: info.Size(), mtime: info.ModTime().Unix(),
+			ext: ext, origExt: fileExtPreserve(base), base: base,
+			nested: strings.Contains(rel, "/"),
+		}
+		if sf.nested {
+			idx := strings.Index(rel, "/")
+			sf.top = rel[:idx]
+			sf.dir = path.Dir(rel)
+		}
+		files = append(files, sf)
 		return nil
 	})
 	if err != nil {
 		return ScanResult{}, err
 	}
 
-	var res ScanResult
-	newTracks := make(map[string]model.Track, len(files))
-	newRels := make(map[string]string, len(files))
-
 	l.mu.RLock()
 	oldTracks := l.tracks
 	oldRels := l.rels
+	overrides := make(map[string]overrideRow, len(l.overrides))
+	for k, v := range l.overrides {
+		overrides[k] = v
+	}
+	folders := make(map[string]folderInfo, len(l.folders))
+	for k, v := range l.folders {
+		folders[k] = v
+	}
 	l.mu.RUnlock()
 
+	byTop := map[string][]*scanFile{}
 	for _, f := range files {
+		if f.nested {
+			byTop[f.top] = append(byTop[f.top], f)
+		}
+	}
+
+	works := make([]*scanWork, 0, len(files))
+	neededTops := map[string]bool{}
+	for _, f := range files {
+		w := &scanWork{f: f, oldRel: f.rel}
 		id := trackID(f.rel)
 		if !forceRebuild {
 			if old, ok := oldTracks[id]; ok && oldRels[id] == f.rel && old.Size == f.size && old.Mtime == f.mtime {
-				newTracks[id] = old
-				newRels[id] = f.rel
-				continue
+				ov, hasOv := overrides[f.rel]
+				needOverride := hasOv && ov.Size == f.size && ov.Mtime == f.mtime &&
+					((ov.Title != "" && ov.Title != old.Title) || (ov.Artist != "" && ov.Artist != old.Artist))
+				if !needOverride {
+					w.reusable = true
+					w.old = old
+				}
 			}
 		}
-		t := l.buildTrack(id, f.rel, f.abs, f.ext, f.size, f.mtime)
+		if !w.reusable {
+			if ov, ok := overrides[f.rel]; ok && ov.Size == f.size && ov.Mtime == f.mtime {
+				ovCopy := ov
+				w.ov = &ovCopy
+			}
+			if f.nested {
+				neededTops[f.top] = true
+			}
+		}
+		works = append(works, w)
+	}
+
+	tagCache := map[string]embeddedTags{}
+	getTags := func(f *scanFile) embeddedTags {
+		if tg, ok := tagCache[f.rel]; ok {
+			return tg
+		}
+		tg := readAllTags(f.abs)
+		tagCache[f.rel] = tg
+		return tg
+	}
+
+	newFolders := map[string]folderInfo{}
+	for top := range neededTops {
+		if _, ok := folders[top]; ok {
+			continue
+		}
+		list := byTop[top]
+		rs := make([]folderTrack, 0, len(list))
+		for _, f := range list {
+			tg := getTags(f)
+			rs = append(rs, folderTrack{base: f.base, tagTitle: tg.Title, tagArtist: tg.Artist})
+		}
+		metaArtist := ""
+		if m := l.folderMetaByTop(top); m != nil {
+			metaArtist = m.RawArtist
+		}
+		fi := computeFolderInfo(rs, metaArtist)
+		folders[top] = fi
+		newFolders[top] = fi
+	}
+
+	for _, w := range works {
+		if w.reusable {
+			continue
+		}
+		w.tags = getTags(w.f)
+		var meta *ExcelMeta
+		var fin *folderInfo
+		if w.f.nested {
+			meta = l.folderMetaByTop(w.f.top)
+			fi := folders[w.f.top]
+			fin = &fi
+		} else {
+			meta = l.fileMetaByRel(w.f.rel)
+		}
+		w.title, w.artist, w.src = resolveMeta(w.f.rel, w.f.base, w.tags, meta, fin, w.ov)
+	}
+
+	items := make([]nameItem, len(works))
+	for i, w := range works {
+		it := nameItem{oldRel: w.f.rel, dir: w.f.dir, ext: w.f.origExt}
+		if w.reusable {
+			it.desiredStem = relStemNoExt(w.f.base, w.f.origExt)
+			it.locked = true
+		} else {
+			it.desiredStem = canonicalFileStem(w.f.rel, w.title, w.artist)
+		}
+		items[i] = it
+	}
+	finalRels := resolveCollisionNames(items)
+
+	// Two-phase rename (via hidden temp names) avoids overwriting files whose
+	// old name equals another file's new canonical name.
+	renames := map[string]string{}
+	type moveOp struct {
+		w     *scanWork
+		temp  string
+		final string
+	}
+	var moves []*moveOp
+	for i, w := range works {
+		if w.reusable {
+			w.finalRel = w.f.rel
+			continue
+		}
+		finalRel := finalRels[i]
+		if finalRel == w.f.rel {
+			w.finalRel = finalRel
+			continue
+		}
+		dir, base := splitRelDirBase(w.f.rel)
+		tempBase := ".renaming-" + strconv.Itoa(i) + "-" + base
+		tempRel := tempBase
+		if dir != "" {
+			tempRel = dir + "/" + tempBase
+		}
+		absOld := filepath.Join(l.root, filepath.FromSlash(w.f.rel))
+		absTemp := filepath.Join(l.root, filepath.FromSlash(tempRel))
+		if err := os.Rename(absOld, absTemp); err != nil {
+			log.Printf("library: rename stage1 failed %s: %v", w.f.rel, err)
+			w.finalRel = w.f.rel
+			continue
+		}
+		w.finalRel = finalRel
+		moves = append(moves, &moveOp{w: w, temp: tempRel, final: finalRel})
+	}
+	for _, mv := range moves {
+		absTemp := filepath.Join(l.root, filepath.FromSlash(mv.temp))
+		absNew := filepath.Join(l.root, filepath.FromSlash(mv.final))
+		if _, statErr := os.Stat(absNew); statErr == nil {
+			mv.final = freeRelForExisting(l.root, mv.final, mv.w.f.origExt)
+			mv.w.finalRel = mv.final
+			absNew = filepath.Join(l.root, filepath.FromSlash(mv.final))
+		}
+		if err := os.Rename(absTemp, absNew); err != nil {
+			log.Printf("library: rename stage2 failed %s -> %s: %v", mv.w.f.rel, mv.final, err)
+			absOld := filepath.Join(l.root, filepath.FromSlash(mv.w.f.rel))
+			if err2 := os.Rename(absTemp, absOld); err2 != nil {
+				log.Printf("library: rename rollback failed %s -> %s: %v", mv.temp, mv.w.f.rel, err2)
+			}
+			mv.w.finalRel = mv.w.f.rel
+			continue
+		}
+		renames[mv.w.f.rel] = mv.final
+	}
+
+	var res ScanResult
+	newTracks := make(map[string]model.Track, len(works))
+	newRels := make(map[string]string, len(works))
+	renameID := map[string]string{}
+	for _, w := range works {
+		if w.reusable {
+			id := trackID(w.f.rel)
+			newTracks[id] = w.old
+			newRels[id] = w.f.rel
+			continue
+		}
+		finalRel := w.finalRel
+		id := trackID(finalRel)
+		var meta *ExcelMeta
+		if w.f.nested {
+			meta = l.folderMetaByTop(w.f.top)
+		} else {
+			meta = l.fileMetaByRel(finalRel)
+		}
+		oldID := trackID(w.oldRel)
+		t := l.assembleTrack(id, finalRel, w.title, w.artist, w.tags, meta, w.f.size, w.f.mtime, oldID)
 		newTracks[id] = t
-		newRels[id] = f.rel
+		newRels[id] = finalRel
+		if oldID != id {
+			renameID[oldID] = id
+		}
 		if old, ok := oldTracks[id]; ok {
 			if trackChanged(old, t) {
 				res.Updated = append(res.Updated, t)
@@ -375,7 +667,32 @@ func (l *Library) Scan() (ScanResult, error) {
 	}
 	sort.Strings(res.Removed)
 
-	if err := l.persist(res, newRels); err != nil {
+	finalRelMeta := make(map[string][2]int64, len(works))
+	for _, w := range works {
+		finalRelMeta[w.finalRel] = [2]int64{w.f.size, w.f.mtime}
+	}
+	finalRelSet := make(map[string]bool, len(works))
+	for _, w := range works {
+		finalRelSet[w.finalRel] = true
+	}
+	newOverrides := make(map[string]overrideRow, len(overrides))
+	for rel, ov := range overrides {
+		nr := rel
+		if r, ok := renames[rel]; ok {
+			nr = r
+		}
+		if !finalRelSet[nr] {
+			continue
+		}
+		sm, ok := finalRelMeta[nr]
+		if !ok || sm[0] != ov.Size || sm[1] != ov.Mtime {
+			continue
+		}
+		ov.RelPath = nr
+		newOverrides[nr] = ov
+	}
+
+	if err := l.persist(res, newRels, renameID, newOverrides, newFolders); err != nil {
 		return res, err
 	}
 	if forceRebuild {
@@ -386,11 +703,48 @@ func (l *Library) Scan() (ScanResult, error) {
 	l.mu.Lock()
 	l.tracks = newTracks
 	l.rels = newRels
+	l.overrides = newOverrides
+	l.folders = folders
 	l.mu.Unlock()
 	if !res.Empty() {
 		l.version.Add(1)
 	}
 	return res, nil
+}
+
+func freeRelForExisting(root, rel, ext string) string {
+	dir, base := splitRelDirBase(rel)
+	stem := relStemNoExt(base, ext)
+	for n := 2; ; n++ {
+		candStem := fmt.Sprintf("%s (%d)", stem, n)
+		candRel := candStem + ext
+		if dir != "" {
+			candRel = dir + "/" + candRel
+		}
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(candRel))); os.IsNotExist(err) {
+			return candRel
+		}
+	}
+}
+
+func (l *Library) fileMetaByRel(rel string) *ExcelMeta {
+	if rid := filenameRID(rel); rid != "" {
+		if m, ok := l.meta[rid]; ok {
+			return &m
+		}
+	}
+	return nil
+}
+
+func (l *Library) folderMetaByTop(top string) *ExcelMeta {
+	m := leadingDigitsRe.FindStringSubmatch(top)
+	if m == nil {
+		return nil
+	}
+	if em, ok := l.meta[m[1]]; ok {
+		return &em
+	}
+	return nil
 }
 
 func trackChanged(a, b model.Track) bool {
@@ -401,83 +755,63 @@ func trackChanged(a, b model.Track) bool {
 		!reflect.DeepEqual(a.Artists, b.Artists) || !reflect.DeepEqual(a.Tags, b.Tags)
 }
 
-func (l *Library) buildTrack(id, rel, abs, ext string, size, mtime int64) model.Track {
-	fileRID := filenameRID(rel)
-	dirRID := folderRID(rel)
-	rid := fileRID
-	if rid == "" {
-		rid = dirRID
-	}
-	base := filepath.Base(abs)
-	ft, fa := ParseFilename(base)
-
-	// A numeric prefix on the file name identifies one song and may use the
-	// full Excel row (title/artist/lang/category).
-	var meta ExcelMeta
-	hasFileMeta := false
-	if fileRID != "" {
-		if m, ok := l.meta[fileRID]; ok {
-			meta = m
-			hasFileMeta = true
-		}
-	}
-	// A numeric top-level directory is usually a collection/album: only inherit
-	// its lang/category, never overwrite individual track titles/artists.
-	var dirMeta ExcelMeta
-	hasDirMeta := false
-	if dirRID != "" && !hasFileMeta {
-		if m, ok := l.meta[dirRID]; ok {
-			dirMeta = m
-			hasDirMeta = true
-		}
-	}
-
-	tg := readAllTags(abs)
-	title := ""
-	artist := ""
-	if hasFileMeta {
-		title = meta.Title
-		artist = meta.Artist
-	}
-	if title == "" {
-		title = tg.Title
-	}
-	if title == "" {
-		title = ft
-	}
-	if artist == "" {
-		artist = tg.Artist
-	}
-	if artist == "" {
-		artist = fa
-	}
-	if title == "" {
-		title = strings.TrimSuffix(base, filepath.Ext(base))
-	}
-	if artist == "" {
-		artist = "未知歌手"
+func (l *Library) assembleTrack(id, rel, title, artist string, tg embeddedTags, meta *ExcelMeta, size, mtime int64, lyricsID string) model.Track {
+	nested := strings.Contains(rel, "/")
+	rid := ""
+	if nested {
+		rid = folderRID(rel)
+	} else {
+		rid = filenameRID(rel)
 	}
 	lang, category := "", ""
-	if hasFileMeta {
+	if meta != nil {
 		lang = meta.Lang
 		category = meta.Category
-	} else if hasDirMeta {
-		lang = dirMeta.Lang
-		category = dirMeta.Category
 	}
 	lang = normalizeLang(lang)
 	category = strings.TrimSpace(category)
 	if lang == "" {
-		lyricsStatus, lyricsLines := l.lyricsHint(id)
+		lyricsStatus, lyricsLines := l.lyricsHint(lyricsID)
 		lang = inferLang(title, artist, tg.Album, tg.Genre, category, lyricsStatus, lyricsLines)
 	}
 	tags := deriveTags(title, artist, tg.Album, tg.Genre, category, lang, rel)
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(rel), "."))
 	return model.Track{
 		ID: id, RID: rid, Title: title, Artist: artist, Album: tg.Album,
 		Ext: ext, Size: size, Mtime: mtime,
 		Lang: lang, Category: category, Artists: splitArtists(artist),
 		Composer: tg.Composer, Genre: tg.Genre, Year: tg.Year, Tags: tags,
 	}
+}
+
+// buildTrack resolves a single track in isolation. It is used by unit tests;
+// Scan resolves tracks with folder-level context instead.
+func (l *Library) buildTrack(id, rel, abs, ext string, size, mtime int64) model.Track {
+	tg := readAllTags(abs)
+	nested := strings.Contains(rel, "/")
+	var meta *ExcelMeta
+	var fin *folderInfo
+	if nested {
+		top := rel
+		if i := strings.Index(rel, "/"); i >= 0 {
+			top = rel[:i]
+		}
+		meta = l.folderMetaByTop(top)
+		if fi, ok := l.folders[top]; ok {
+			fiCopy := fi
+			fin = &fiCopy
+		} else {
+			fi := folderInfo{Orient: "right", SingleSong: true, UniformBad: map[string]bool{}}
+			if meta != nil {
+				fi.MetaArtist = meta.RawArtist
+			}
+			fin = &fi
+		}
+	} else {
+		meta = l.fileMetaByRel(rel)
+	}
+	title, artist, _ := resolveMeta(rel, path.Base(rel), tg, meta, fin, nil)
+	return l.assembleTrack(id, rel, title, artist, tg, meta, size, mtime, id)
 }
 
 func (l *Library) lyricsHint(trackID string) (status, lines string) {
@@ -491,8 +825,11 @@ func (l *Library) lyricsHint(trackID string) (status, lines string) {
 	return status, lines
 }
 
-func (l *Library) persist(res ScanResult, newRels map[string]string) error {
-	if res.Empty() {
+func (l *Library) persist(res ScanResult, newRels map[string]string, renameID map[string]string, overrides map[string]overrideRow, newFolders map[string]folderInfo) error {
+	if l.db == nil {
+		return nil
+	}
+	if res.Empty() && len(newFolders) == 0 {
 		return nil
 	}
 	tx, err := l.db.Begin()
@@ -501,11 +838,53 @@ func (l *Library) persist(res ScanResult, newRels map[string]string) error {
 	}
 	defer tx.Rollback()
 
-	for _, id := range res.Removed {
-		if _, err := tx.Exec(`DELETE FROM tracks WHERE id = ?`, id); err != nil {
+	for top, fi := range newFolders {
+		badKeys := make([]string, 0, len(fi.UniformBad))
+		for k := range fi.UniformBad {
+			badKeys = append(badKeys, k)
+		}
+		single := 0
+		if fi.SingleSong {
+			single = 1
+		}
+		if _, err := tx.Exec(`INSERT INTO folder_meta (top, orient, single_song, uniform_bad, meta_artist, updated_at)
+			VALUES (?, ?, ?, ?, ?, strftime('%s','now'))
+			ON CONFLICT(top) DO UPDATE SET orient=excluded.orient, single_song=excluded.single_song,
+				uniform_bad=excluded.uniform_bad, meta_artist=excluded.meta_artist, updated_at=excluded.updated_at`,
+			top, fi.Orient, single, marshalStrings(badKeys), fi.MetaArtist); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM lyrics WHERE track_id = ?`, id); err != nil {
+	}
+
+	if _, err := tx.Exec(`DELETE FROM track_overrides`); err != nil {
+		return err
+	}
+	if len(overrides) > 0 {
+		stmt, err := tx.Prepare(`INSERT INTO track_overrides (rel_path, title, artist, source, size, mtime, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		for _, ov := range overrides {
+			if _, err := stmt.Exec(ov.RelPath, ov.Title, ov.Artist, ov.Source, ov.Size, ov.Mtime, ov.UpdatedAt); err != nil {
+				stmt.Close()
+				return err
+			}
+		}
+		stmt.Close()
+	}
+
+	for _, id := range res.Removed {
+		if newID, ok := renameID[id]; ok {
+			if _, err := tx.Exec(`UPDATE OR REPLACE lyrics SET track_id = ? WHERE track_id = ?`, newID, id); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(`DELETE FROM lyrics WHERE track_id = ?`, id); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`DELETE FROM tracks WHERE id = ?`, id); err != nil {
 			return err
 		}
 	}
