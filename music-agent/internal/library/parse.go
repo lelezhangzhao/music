@@ -12,10 +12,11 @@ import (
 )
 
 var (
-	leadingRIDRe = regexp.MustCompile(`^(\d+)_`)
-	dupSuffixRe  = regexp.MustCompile(`\s*[\(（]\d+[\)）]\s*$`)
-	metaTagRe    = regexp.MustCompile(`(?i)\s*\[(mqms|hi-res|flac|320k|hq|无损|高音质)\]\s*`)
-	multiSpaceRe = regexp.MustCompile(`\s+`)
+	leadingRIDRe   = regexp.MustCompile(`^(\d+)_`)
+	dupSuffixRe    = regexp.MustCompile(`\s*[\(（]\d+[\)）]\s*$`)
+	metaTagRe      = regexp.MustCompile(`(?i)\s*\[(mqms|hi-res|flac|320k|hq|无损|高音质)\]\s*`)
+	multiSpaceRe   = regexp.MustCompile(`\s+`)
+	numericGenreRe = regexp.MustCompile(`^\d+(?:[_-]\d+)*$`)
 
 	artistSplitRe = regexp.MustCompile(`(?i)\s*(?:&|/|,|，|、|;|；|×|\+)\s*|\s+(?:feat\.?|ft\.?|featuring|vs\.?)\s+`)
 
@@ -135,6 +136,12 @@ var junkGenres = map[string]bool{
 	"": true, "kuwo": true, "kugou": true, "qqmusic": true, "netease": true,
 	"unknown": true, "other": true, "misc": true, "none": true, "null": true,
 	"music": true, "audio": true, "various": true, "unknown genre": true,
+	"未知": true, "未知流派": true,
+}
+
+var junkGenreHints = []string{
+	".com", ".cn", ".net", "www.", "http", "分享", "收藏", "公众号",
+	"影音", "上传", "首发", "推广", "qq", "音乐群",
 }
 
 func cleanGenre(raw string) string {
@@ -142,8 +149,17 @@ func cleanGenre(raw string) string {
 	if g == "" {
 		return ""
 	}
-	if junkGenres[strings.ToLower(g)] {
+	low := strings.ToLower(g)
+	if junkGenres[low] {
 		return ""
+	}
+	if numericGenreRe.MatchString(g) {
+		return ""
+	}
+	for _, hint := range junkGenreHints {
+		if strings.Contains(low, hint) {
+			return ""
+		}
 	}
 	if len([]rune(g)) > 40 {
 		return ""

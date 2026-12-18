@@ -25,7 +25,7 @@ const schemaVersion = "3"
 
 // trackBuildVersion is bumped whenever buildTrack output changes so that the
 // next Scan rebuilds metadata from files without wiping the tracks table.
-const trackBuildVersion = "4"
+const trackBuildVersion = "5"
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tracks (
