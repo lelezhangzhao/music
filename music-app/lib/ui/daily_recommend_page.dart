@@ -122,7 +122,11 @@ class _DailyRecommendPageState extends State<DailyRecommendPage> {
               if (state?.stale == true) _buildStaleBanner(state!),
               Expanded(child: _buildBody(player)),
               if (player != null)
-                PlayerBar(player: player, controller: widget.controller),
+                PlayerBar(
+                  player: player,
+                  lyrics: widget.controller.lyrics,
+                  controller: widget.controller,
+                ),
             ],
           ),
         ),
