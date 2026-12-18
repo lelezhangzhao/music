@@ -533,6 +533,44 @@ func TestScanAppliesOverrideRenamesAndMigratesState(t *testing.T) {
 	}
 }
 
+func TestScanRenamesLongFilename(t *testing.T) {
+	root := t.TempDir()
+	base := "123_" + strings.Repeat("长", 76) + " - 王歌手.mp3"
+	if err := os.WriteFile(filepath.Join(root, base), []byte("not audio"), 0o644); err != nil {
+		t.Skipf("filesystem rejects long filename: %v", err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "library.db")
+	lib, err := Open(root, dbPath, "")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer lib.Close()
+	if _, err := lib.Scan(); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, base)); !os.IsNotExist(err) {
+		t.Errorf("old long filename still exists err=%v", err)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("entries=%d, want 1", len(entries))
+	}
+	name := entries[0].Name()
+	if strings.HasPrefix(name, ".renaming-") || !strings.HasPrefix(name, "123_长") || len(name) > 255 {
+		t.Errorf("unexpected renamed file %q (len=%d)", name, len(name))
+	}
+	res, err := lib.Scan()
+	if err != nil {
+		t.Fatalf("second scan: %v", err)
+	}
+	if !res.Empty() {
+		t.Fatalf("second scan should be empty, got added=%d updated=%d removed=%d", len(res.Added), len(res.Updated), len(res.Removed))
+	}
+}
+
 func TestScanPersistsFolderMeta(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "合集")

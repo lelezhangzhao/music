@@ -27,7 +27,7 @@ const schemaVersion = "3"
 
 // trackBuildVersion is bumped whenever buildTrack output changes so that the
 // next Scan rebuilds metadata from files without wiping the tracks table.
-const trackBuildVersion = "6"
+const trackBuildVersion = "7"
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tracks (
@@ -590,14 +590,26 @@ func (l *Library) Scan() (ScanResult, error) {
 			w.finalRel = finalRel
 			continue
 		}
-		dir, base := splitRelDirBase(w.f.rel)
-		tempBase := ".renaming-" + strconv.Itoa(i) + "-" + base
+		dir, _ := splitRelDirBase(w.f.rel)
+		sum := sha1.Sum([]byte(w.f.rel))
+		tempBase := ".renaming-" + strconv.Itoa(i) + "-" + hex.EncodeToString(sum[:4])
 		tempRel := tempBase
 		if dir != "" {
 			tempRel = dir + "/" + tempBase
 		}
 		absOld := filepath.Join(l.root, filepath.FromSlash(w.f.rel))
 		absTemp := filepath.Join(l.root, filepath.FromSlash(tempRel))
+		for n := 1; ; n++ {
+			if _, err := os.Stat(absTemp); os.IsNotExist(err) {
+				break
+			}
+			tempBase = ".renaming-" + strconv.Itoa(i) + "-" + hex.EncodeToString(sum[:4]) + "-" + strconv.Itoa(n)
+			tempRel = tempBase
+			if dir != "" {
+				tempRel = dir + "/" + tempBase
+			}
+			absTemp = filepath.Join(l.root, filepath.FromSlash(tempRel))
+		}
 		if err := os.Rename(absOld, absTemp); err != nil {
 			log.Printf("library: rename stage1 failed %s: %v", w.f.rel, err)
 			w.finalRel = w.f.rel
