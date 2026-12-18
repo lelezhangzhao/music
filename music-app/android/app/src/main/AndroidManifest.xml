@@ -45,6 +45,14 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <!-- 小部件按钮透明 trampoline：获得前台启动资格后拉起 WidgetPlaybackHostService，不显示界面 -->
+        <activity
+            android:name=".WidgetControlActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity="com.localmusic.music_app.widget_control"
+            android:theme="@style/WidgetControlTheme" />
         <service
             android:name=".StreamKeepAliveService"
             android:exported="false"

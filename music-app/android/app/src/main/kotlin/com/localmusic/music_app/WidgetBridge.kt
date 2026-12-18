@@ -648,18 +648,26 @@ object WidgetBridge {
     }
 
     /**
-     * 控制按钮直接通过 PendingIntent.getForegroundService 拉起宿主前台服务，
-     * 不再经过广播：MIUI Greezer 会跳过发往 cached/frozen 进程的广播，
-     * 而直接启动 FGS 能让系统唤醒进程并执行按钮指令。
+     * 控制按钮通过 PendingIntent.getActivity 拉起透明 trampoline Activity，
+     * 由它在 onResume（进程处于前台）时再启动宿主前台服务。
+     *
+     * 不能直接用 PendingIntent.getForegroundService：Android 12+ 会以
+     * "Background start not allowed" 拒绝后台（widget PendingIntent 同样）启动 FGS，
+     * 导致点击完全无反应。走 Activity 既不受后台启动限制，也不需要显示 App 界面。
      */
     private fun controlPending(context: Context, requestCode: Int, control: String): PendingIntent {
-        val intent = WidgetPlaybackHostService.controlIntent(context, control)
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            PendingIntent.getForegroundService(context, requestCode, intent, flags)
-        } else {
-            PendingIntent.getService(context, requestCode, intent, flags)
+        val intent = Intent(context, WidgetControlActivity::class.java).apply {
+            putExtra(EXTRA_CONTROL, control)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
         }
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 
     private fun contentWidthDp(options: Bundle?): Int {
