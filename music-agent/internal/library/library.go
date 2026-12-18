@@ -25,7 +25,7 @@ const schemaVersion = "3"
 
 // trackBuildVersion is bumped whenever buildTrack output changes so that the
 // next Scan rebuilds metadata from files without wiping the tracks table.
-const trackBuildVersion = "3"
+const trackBuildVersion = "4"
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tracks (
@@ -471,7 +471,7 @@ func (l *Library) buildTrack(id, rel, abs, ext string, size, mtime int64) model.
 		lyricsStatus, lyricsLines := l.lyricsHint(id)
 		lang = inferLang(title, artist, tg.Album, tg.Genre, category, lyricsStatus, lyricsLines)
 	}
-	tags := deriveTags(title, category, lang)
+	tags := deriveTags(title, artist, tg.Album, tg.Genre, category, lang, rel)
 	return model.Track{
 		ID: id, RID: rid, Title: title, Artist: artist, Album: tg.Album,
 		Ext: ext, Size: size, Mtime: mtime,

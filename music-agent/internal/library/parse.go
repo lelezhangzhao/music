@@ -204,54 +204,6 @@ func splitArtists(artist string) []string {
 	return out
 }
 
-// deriveTags produces lightweight system "version/scene" tags from the title.
-func deriveTags(title, category, lang string) []string {
-	text := strings.TrimSpace(title)
-	if text == "" && category == "" && lang == "" {
-		return nil
-	}
-	tags := make([]string, 0, 4)
-	add := func(tag string) {
-		for _, t := range tags {
-			if t == tag {
-				return
-			}
-		}
-		tags = append(tags, tag)
-	}
-	if reLive.MatchString(text) {
-		add("现场")
-	}
-	if reAccomp.MatchString(text) {
-		add("伴奏")
-	}
-	if reDJ.MatchString(text) {
-		add("DJ")
-	}
-	if reRemix.MatchString(text) {
-		add("Remix")
-	}
-	if reMedley.MatchString(text) {
-		add("串烧")
-	}
-	if reCover.MatchString(text) {
-		add("翻唱")
-	}
-	if category == "纯音乐" || lang == "纯音乐" || rePure.MatchString(text) {
-		add("纯音乐")
-	}
-	if reDuet.MatchString(text) {
-		add("合唱")
-	}
-	if reClip.MatchString(text) {
-		add("片段")
-	}
-	if len(tags) == 0 {
-		return nil
-	}
-	return tags
-}
-
 // filenameRID returns the numeric ID prefix of the file name (e.g. 12345_song.mp3 -> 12345).
 func filenameRID(rel string) string {
 	base := filepath.Base(filepath.FromSlash(rel))
