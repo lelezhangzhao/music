@@ -1,9 +1,13 @@
 package library
 
 import (
+	"context"
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 )
@@ -357,6 +361,61 @@ func TestMatchOnline(t *testing.T) {
 	m, ok = matchOnline("红唇", qq, nil)
 	if !ok || m.source != "qq" {
 		t.Fatalf("single-source top match=%+v ok=%v", m, ok)
+	}
+}
+
+type countingTransport struct {
+	calls int32
+}
+
+func (c *countingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	atomic.AddInt32(&c.calls, 1)
+	return nil, errors.New("unexpected network call")
+}
+
+func TestEnrichMissingSkipsStoredOverride(t *testing.T) {
+	root := t.TempDir()
+	rel := "123_旧歌 - 王歌手.mp3"
+	abs := filepath.Join(root, rel)
+	if err := os.WriteFile(abs, []byte("not audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := Open(root, filepath.Join(t.TempDir(), "library.db"), "")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer lib.Close()
+	if _, err := lib.Scan(); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	tracks := lib.AllTracks()
+	if len(tracks) != 1 {
+		t.Fatalf("tracks=%d, want 1", len(tracks))
+	}
+	tr := tracks[0]
+	tr.Title = "kuwo" // isBadTitle would normally trigger enrichment
+	lib.mu.Lock()
+	lib.tracks[tr.ID] = tr
+	lib.overrides[rel] = overrideRow{
+		RelPath: rel, Title: tr.Title, Artist: tr.Artist, Source: "qq",
+		Size: tr.Size, Mtime: tr.Mtime, UpdatedAt: 1,
+	}
+	lib.mu.Unlock()
+
+	oldTransport := enrichHTTPClient.Transport
+	ct := &countingTransport{}
+	enrichHTTPClient.Transport = ct
+	defer func() { enrichHTTPClient.Transport = oldTransport }()
+
+	n, err := lib.EnrichMissing(context.Background(), 0)
+	if err != nil {
+		t.Fatalf("enrich: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("applied=%d, want 0", n)
+	}
+	if calls := atomic.LoadInt32(&ct.calls); calls != 0 {
+		t.Errorf("network requests=%d, want 0", calls)
 	}
 }
 

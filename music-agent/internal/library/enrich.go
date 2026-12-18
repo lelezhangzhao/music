@@ -300,8 +300,8 @@ func (l *Library) EnrichMissing(ctx context.Context, limit int) (int, error) {
 			continue
 		}
 		if ov, ok := l.overrides[rel]; ok && ov.Size == t.Size && ov.Mtime == t.Mtime &&
-			(ov.Artist != "" || ov.Title != "") && (ov.Artist != t.Artist || ov.Title != t.Title) {
-			continue // override already stored, waiting for next Scan
+			ov.Artist != "" && ov.Title != "" {
+			continue // override already stored/applied
 		}
 		todo = append(todo, missingTrack{rel: rel, title: t.Title, artist: t.Artist, size: t.Size, mtime: t.Mtime})
 	}
