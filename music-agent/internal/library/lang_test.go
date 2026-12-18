@@ -126,6 +126,22 @@ func TestInferLangRules(t *testing.T) {
 	}
 }
 
+func TestFixTagText(t *testing.T) {
+	cases := map[string]string{
+		"¿¨Â·Àï":       "卡路里",
+		"G.E.M.µË×ÏÆå": "G.E.M.邓紫棋",
+		"38¶È6":        "38度6",
+		"Café":         "Café",
+		"卡路里":          "卡路里",
+		"Plain Title":  "Plain Title",
+	}
+	for in, want := range cases {
+		if got := fixTagText(in); got != want {
+			t.Errorf("fixTagText(%q)=%q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestNormalizeLang(t *testing.T) {
 	cases := map[string]string{
 		"华语":  LangChinese,

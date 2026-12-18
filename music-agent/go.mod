@@ -10,6 +10,8 @@ require (
 	modernc.org/sqlite v1.34.5
 )
 
+require golang.org/x/text v0.21.0
+
 require (
 	github.com/dhowden/tag v0.0.0-20240417053706-3d75831295e8
 	github.com/dustin/go-humanize v1.0.1 // indirect

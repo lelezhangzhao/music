@@ -5,8 +5,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/dhowden/tag"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 var (
@@ -76,14 +78,55 @@ func readAllTags(path string) embeddedTags {
 		return embeddedTags{}
 	}
 	var out embeddedTags
-	out.Title = strings.TrimSpace(m.Title())
-	out.Artist = strings.TrimSpace(m.Artist())
-	out.Album = cleanAlbum(m.Album())
-	out.Composer = strings.TrimSpace(m.Composer())
-	out.Genre = cleanGenre(m.Genre())
+	out.Title = strings.TrimSpace(fixTagText(m.Title()))
+	out.Artist = strings.TrimSpace(fixTagText(m.Artist()))
+	out.Album = cleanAlbum(fixTagText(m.Album()))
+	out.Composer = strings.TrimSpace(fixTagText(m.Composer()))
+	out.Genre = cleanGenre(fixTagText(m.Genre()))
 	out.Year = m.Year()
 	if out.Year < 1900 || out.Year > 2100 {
 		out.Year = 0
+	}
+	return out
+}
+
+// fixTagText repairs common mojibake where GBK bytes were decoded as Latin-1
+// by the tag reader (e.g. "¿¨Â·Àï" -> "卡路里").
+func fixTagText(s string) string {
+	if s == "" {
+		return s
+	}
+	runes := []rune(s)
+	nonASCII := 0
+	for _, r := range runes {
+		if r < 0x80 {
+			continue
+		}
+		if r > 0xFF {
+			return s
+		}
+		nonASCII++
+	}
+	if nonASCII < 2 || nonASCII*3 < len(runes) {
+		return s
+	}
+	raw := make([]byte, 0, len(runes))
+	for _, r := range runes {
+		raw = append(raw, byte(r))
+	}
+	decoded, err := simplifiedchinese.GB18030.NewDecoder().Bytes(raw)
+	if err != nil {
+		return s
+	}
+	out := string(decoded)
+	cjk := 0
+	for _, r := range out {
+		if unicode.Is(unicode.Han, r) {
+			cjk++
+		}
+	}
+	if cjk < 1 {
+		return s
 	}
 	return out
 }
