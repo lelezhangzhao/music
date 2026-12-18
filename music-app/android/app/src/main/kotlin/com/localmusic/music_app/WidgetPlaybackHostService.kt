@@ -46,6 +46,7 @@ class WidgetPlaybackHostService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Android 8+ startForegroundService 要求 5s 内进入前台：先前台，再拉引擎。
+        // 这里必须最先执行，确保小部件直接拉起服务时进程立刻提升为 FGS，不被系统/MIUI 冻结。
         enterForeground()
         if (startedAtMs == 0L) startedAtMs = SystemClock.elapsedRealtime()
         val control = intent?.getStringExtra(WidgetBridge.EXTRA_CONTROL)
@@ -67,19 +68,32 @@ class WidgetPlaybackHostService : Service() {
         super.onDestroy()
     }
 
-    /** 首次接入走 attach(initialControl)；同一引擎的后续指令交给 WidgetBridge 分发。 */
+    /**
+     * 把按钮指令交给 Flutter：
+     * - 已有活跃通道（App 界面或共享引擎正在运行）→ 直接转发（服务本身已前台，进程不会被冻结）；
+     * - 首次接入引擎 → attach(initialControl)，由 Dart 启动后 consumePendingControl 消费；
+     * - 同一引擎尚未就绪 → 更新 pendingControl，避免指令丢失。
+     */
     private fun handOffControl(control: String) {
-        val engine = obtainSharedEngine() ?: return
+        val ctx = applicationContext
+        if (WidgetBridge.hasChannel()) {
+            WidgetBridge.dispatchControl(ctx, control)
+            return
+        }
+        val engine = obtainSharedEngine() ?: run {
+            Log.w(TAG, "shared engine unavailable, control=$control")
+            return
+        }
         if (engine !== attachedEngine) {
             attachedEngine = engine
             try {
                 WidgetBridge.trackEngine(engine)
                 val messenger = engine.dartExecutor.binaryMessenger
-                WidgetBridge.attach(applicationContext, messenger, control)
-                StorageBridge.attach(applicationContext, messenger)
-                StreamServiceBridge.attach(applicationContext, messenger)
-                AudioRouteBridge.attach(applicationContext, messenger)
-                UpdateBridge.attach(applicationContext, messenger)
+                WidgetBridge.attach(ctx, messenger, control)
+                StorageBridge.attach(ctx, messenger)
+                StreamServiceBridge.attach(ctx, messenger)
+                AudioRouteBridge.attach(ctx, messenger)
+                UpdateBridge.attach(ctx, messenger)
                 // NotificationPermissionBridge 需要 Activity，headless 场景跳过；
                 // 其 Dart 调用均有 try/catch 兜底。
                 Log.i(TAG, "attached audio_service engine, control=$control")
@@ -89,8 +103,11 @@ class WidgetPlaybackHostService : Service() {
             }
             return
         }
-        if (WidgetBridge.hasChannel()) {
-            WidgetBridge.dispatchControl(applicationContext, control)
+        // 引擎已存在但 Dart 侧尚未就绪：同 messenger 只更新 pendingControl。
+        try {
+            WidgetBridge.attach(ctx, engine.dartExecutor.binaryMessenger, control)
+        } catch (e: Exception) {
+            Log.w(TAG, "queue pending widget control failed", e)
         }
     }
 
@@ -207,6 +224,13 @@ class WidgetPlaybackHostService : Service() {
         private const val START_TIMEOUT_MS = 90_000L
         private const val IDLE_STOP_MS = 60_000L
 
+        /** 构造给 PendingIntent.getForegroundService / startForegroundService 使用的控制 Intent。 */
+        fun controlIntent(context: Context, control: String): Intent {
+            return Intent(context, WidgetPlaybackHostService::class.java).apply {
+                if (control.isNotEmpty()) putExtra(WidgetBridge.EXTRA_CONTROL, control)
+            }
+        }
+
         /**
          * 冷路径入口：后台启动宿主服务并带上按钮指令。
          * 返回 false 时调用方（WidgetBridge.dispatchControl）会自行回退 launchApp。
@@ -214,9 +238,7 @@ class WidgetPlaybackHostService : Service() {
         fun start(context: Context, control: String): Boolean {
             val ctx = context.applicationContext
             return try {
-                val intent = Intent(ctx, WidgetPlaybackHostService::class.java).apply {
-                    if (control.isNotEmpty()) putExtra(WidgetBridge.EXTRA_CONTROL, control)
-                }
+                val intent = controlIntent(ctx, control)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     ctx.startForegroundService(intent)
                 } else {

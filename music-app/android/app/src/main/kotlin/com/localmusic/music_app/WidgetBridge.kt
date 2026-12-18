@@ -647,18 +647,19 @@ object WidgetBridge {
         )
     }
 
-    /** 控制按钮一律走广播（MusicWidgetProvider ACTION_CONTROL），live 还是冷启动交给 dispatchControl。 */
+    /**
+     * 控制按钮直接通过 PendingIntent.getForegroundService 拉起宿主前台服务，
+     * 不再经过广播：MIUI Greezer 会跳过发往 cached/frozen 进程的广播，
+     * 而直接启动 FGS 能让系统唤醒进程并执行按钮指令。
+     */
     private fun controlPending(context: Context, requestCode: Int, control: String): PendingIntent {
-        val intent = Intent(context, MusicWidgetProvider::class.java).apply {
-            action = ACTION_CONTROL
-            putExtra(EXTRA_CONTROL, control)
+        val intent = WidgetPlaybackHostService.controlIntent(context, control)
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(context, requestCode, intent, flags)
+        } else {
+            PendingIntent.getService(context, requestCode, intent, flags)
         }
-        return PendingIntent.getBroadcast(
-            context,
-            requestCode,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
     }
 
     private fun contentWidthDp(options: Bundle?): Int {

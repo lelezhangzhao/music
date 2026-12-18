@@ -1,7 +1,7 @@
 name: music_app
 description: "本地曲库 P2P 直连音乐客户端（Android / iOS / Windows / Web）"
 publish_to: 'none'
-version: 0.2.16+18
+version: 0.2.17+19
 
 environment:
   sdk: ^3.5.0
