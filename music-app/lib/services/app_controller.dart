@@ -55,9 +55,30 @@ class AppController extends ChangeNotifier {
   BluetoothPlaybackCoordinator? _bluetoothCoordinator;
   int _powerampEpoch = 0;
   DateTime? _lastPowerampRefreshAttempt;
+  DateTime? _streamNotFoundRefreshAt;
+  Timer? _powerampRetryTimer;
+  Timer? _powerampWatchTimer;
+  Object? _powerampRefreshToken;
+  int _powerampRetryCount = 0;
 
   /// 自动/手动刷新播放列表距今的节流窗口。
   static const Duration _powerampRefreshInterval = Duration(minutes: 5);
+
+  /// 播放列表指纹缓存键（值含服务端/账号 + 曲库总数 + 首尾曲目 ID）。
+  static const String _powerampFingerprintKey = 'poweramp_playlist_fingerprint';
+
+  /// 导出失败后的自动重试：间隔 10s / 20s / 40s，最多 3 次。
+  static const Duration _powerampRetryBaseDelay = Duration(seconds: 10);
+  static const int _powerampMaxRetries = 3;
+
+  /// 后台保活开启时的曲库变化轮询间隔（仅两个单条分页请求，开销很小）。
+  static const Duration _powerampWatchInterval = Duration(minutes: 10);
+
+  /// 全库并发拉取的总超时上限。
+  static const Duration _powerampFetchTimeout = Duration(seconds: 120);
+
+  /// 流代理上游 404 触发刷新播放列表的最小间隔。
+  static const Duration _streamNotFoundRefreshInterval = Duration(seconds: 60);
 
   bool get exportingPowerampPlaylist => _powerampExport != null;
 
@@ -173,6 +194,7 @@ class AppController extends ChangeNotifier {
 
     final manager = ConnectionManager(api: client);
     final streamProxy = createStreamProxy(cache: audioCache);
+    streamProxy.setUpstreamNotFoundListener(_onStreamTrackNotFound);
     final proxyReady = streamProxy.start(manager.ensureTunnel);
     _proxyReady = proxyReady;
     unawaited(proxyReady.then((_) {}, onError: (Object _) {}));
@@ -214,12 +236,18 @@ class AppController extends ChangeNotifier {
     // 再静默刷新播放列表（流代理端口每次启动可能变化）。
     unawaited(proxyReady.then((_) async {
       if (api != client) return;
-      await _syncPowerampKeepAlive();
-      if (api != client) return;
-      await patchPowerampPlaylistBaseIfNeeded();
-      if (api != client) return;
-      await refreshPowerampPlaylistIfEnabled();
-    }, onError: (Object _) {}));
+      try {
+        await _syncPowerampKeepAlive();
+        if (api != client) return;
+        await patchPowerampPlaylistBaseIfNeeded();
+        if (api != client) return;
+        await refreshPowerampPlaylistIfEnabled();
+      } catch (e) {
+        debugPrint('[poweramp] startup playlist refresh error: $e');
+      }
+    }, onError: (Object e) {
+      debugPrint('[poweramp] proxy start error: $e');
+    }));
     _notify();
   }
 
@@ -232,8 +260,9 @@ class AppController extends ChangeNotifier {
 
   Future<bool> isPowerampPlaylistEnabled() async {
     final stored = _prefs?.getBool('poweramp_playlist_enabled');
-    if (stored != null) return stored;
-    // 兼容 pref 丢失/升级场景：磁盘上已有播放列表时视为已启用。
+    if (stored == true) return true;
+    // 兼容 pref 丢失/升级/被错误关闭场景：磁盘上已有播放列表时视为已启用并回写 pref，
+    // 否则旧播放列表（含过期曲目 ID）将永远无法被自动刷新。
     final cache = audioCache;
     if (cache == null) return false;
     try {
@@ -242,7 +271,10 @@ class AppController extends ChangeNotifier {
       if (!stats.supported || !stats.external || stats.rootPath.isEmpty) {
         return false;
       }
-      return await powerampPlaylistFileExists(rootPath: stats.rootPath);
+      final exists = await powerampPlaylistFileExists(rootPath: stats.rootPath);
+      if (!exists) return false;
+      await _setPowerampPlaylistEnabled(true);
+      return true;
     } catch (_) {
       return false;
     }
@@ -270,6 +302,7 @@ class AppController extends ChangeNotifier {
       await _prefs?.setBool('poweramp_keepalive', value);
     } catch (_) {}
     await setStreamKeepAliveEnabled(value);
+    _syncPowerampWatchTimer();
     _notify();
   }
 
@@ -278,7 +311,63 @@ class AppController extends ChangeNotifier {
         await isPowerampPlaylistEnabled();
     powerampKeepAlive = enabled;
     await setStreamKeepAliveEnabled(enabled);
+    _syncPowerampWatchTimer();
     _notify();
+  }
+
+  /// 后台保活开启时定时做轻量曲库指纹检查，曲库变化（如曲目 ID 改变）后重建播放列表。
+  void _syncPowerampWatchTimer() {
+    if (_disposed || !powerampKeepAlive || api == null) {
+      _powerampWatchTimer?.cancel();
+      _powerampWatchTimer = null;
+      return;
+    }
+    if (_powerampWatchTimer != null) return;
+    _powerampWatchTimer = Timer.periodic(_powerampWatchInterval, (_) {
+      if (_disposed || api == null) {
+        _syncPowerampWatchTimer();
+        return;
+      }
+      unawaited(refreshPowerampPlaylistIfEnabled());
+    });
+  }
+
+  void _cancelPowerampRetryTimer() {
+    _powerampRetryTimer?.cancel();
+    _powerampRetryTimer = null;
+  }
+
+  void _schedulePowerampRetry() {
+    if (_disposed || api == null) return;
+    if (_powerampRetryCount >= _powerampMaxRetries) return;
+    _cancelPowerampRetryTimer();
+    final attempt = _powerampRetryCount + 1;
+    _powerampRetryCount = attempt;
+    final delay = _powerampRetryBaseDelay * (1 << (attempt - 1));
+    debugPrint(
+      '[poweramp] refresh playlist retry #$attempt in ${delay.inSeconds}s',
+    );
+    _powerampRetryTimer = Timer(delay, () {
+      _powerampRetryTimer = null;
+      if (_disposed || api == null) return;
+      unawaited(refreshPowerampPlaylistIfEnabled(force: true));
+    });
+  }
+
+  /// 流代理上游返回 404：播放列表中的曲目 ID 可能已过期，限频触发一次刷新。
+  void _onStreamTrackNotFound(String trackId) {
+    if (_disposed || api == null) return;
+    final now = DateTime.now();
+    final last = _streamNotFoundRefreshAt;
+    if (last != null &&
+        now.difference(last) < _streamNotFoundRefreshInterval) {
+      return;
+    }
+    _streamNotFoundRefreshAt = now;
+    debugPrint(
+      '[poweramp] stream $trackId not found upstream, refreshing playlist',
+    );
+    unawaited(refreshPowerampPlaylistIfEnabled(force: true));
   }
 
   /// 导出/更新供 Poweramp 扫描的全库播放列表（Music/yue/本地曲库.m3u8）。
@@ -298,11 +387,17 @@ class AppController extends ChangeNotifier {
       if (epoch == _powerampEpoch) {
         powerampPlaylistError = null;
         powerampPlaylistUpdatedAt = DateTime.now().millisecondsSinceEpoch;
+        _powerampRetryCount = 0;
+        _cancelPowerampRetryTimer();
+        debugPrint(
+          '[poweramp] playlist written: ${result.trackCount} tracks -> ${result.path}',
+        );
       }
       return result;
     } catch (e) {
       if (epoch == _powerampEpoch) {
         powerampPlaylistError = e.toString();
+        debugPrint('[poweramp] playlist export failed: $e');
       }
       rethrow;
     } finally {
@@ -314,6 +409,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<PowerampPlaylistResult> _exportPowerampPlaylistInternal() async {
+    final epoch = _powerampEpoch;
     final client = api;
     final streamProxy = proxy;
     final cache = audioCache;
@@ -336,7 +432,7 @@ class AppController extends ChangeNotifier {
         '请先授予「所有文件访问」权限，将缓存目录切换到 内部存储/Music/yue',
       );
     }
-    final tracks = await client.allTracks();
+    final tracks = await _fetchAllTracksForExport(client);
     if (tracks.isEmpty) {
       throw const PowerampPlaylistException('曲库为空，未生成播放列表');
     }
@@ -355,6 +451,15 @@ class AppController extends ChangeNotifier {
       content: content,
       trackCount: tracks.length,
     );
+    final fingerprint = powerampLibraryFingerprint(tracks);
+    if (epoch == _powerampEpoch && api == client && proxy == streamProxy) {
+      try {
+        await _prefs?.setString(
+          _powerampFingerprintKey,
+          _powerampFingerprintValue(client, fingerprint),
+        );
+      } catch (_) {}
+    }
     await _setPowerampPlaylistEnabled(true);
     // 首次导出默认开启后台保活，否则切到 Poweramp 时 App 会被系统冻结导致播放失败
     if (_prefs?.getBool('poweramp_keepalive') == null) {
@@ -367,27 +472,148 @@ class AppController extends ChangeNotifier {
   }
 
   /// 曾导出过播放列表时，按当前流代理端口与曲库自动刷新（静默）。
-  /// 成功后 5 分钟内不重复刷新；失败不占用节流窗口，下次回到前台重试，
-  /// 错误信息记录在 [powerampPlaylistError] 供设置面板展示。
+  ///
+  /// - 先本地改写端口，再用轻量指纹（总数 + 首尾曲目 ID）判断曲库是否变化，
+  ///   未变化直接跳过全库重建；
+  /// - 指纹变化或旧版本无指纹时并发拉取全库重建；
+  /// - 失败自动退避重试（10s/20s/40s，最多 3 次），错误记录在
+  ///   [powerampPlaylistError] 供设置面板展示。
   Future<void> refreshPowerampPlaylistIfEnabled({bool force = false}) async {
+    if (_disposed) return;
     if (!await isPowerampPlaylistEnabled()) return;
+    if (_disposed) return;
     final now = DateTime.now();
-    final last = _lastPowerampRefreshAttempt;
-    if (!force &&
-        last != null &&
-        now.difference(last) < _powerampRefreshInterval) {
-      return;
-    }
-    _lastPowerampRefreshAttempt = now;
-    try {
-      // 先快速把旧端口改为当前端口（纯本地，不依赖网络），再拉全库完整刷新。
-      await patchPowerampPlaylistBaseIfNeeded();
-      await exportPowerampPlaylist();
-    } catch (_) {
-      // 失败不占用节流窗口，下次回到前台或启动时重试。
-      if (_lastPowerampRefreshAttempt == now) {
-        _lastPowerampRefreshAttempt = null;
+    if (!force) {
+      final last = _lastPowerampRefreshAttempt;
+      if (last != null &&
+          now.difference(last) < _powerampRefreshInterval) {
+        return;
       }
+      // 新的非重试触发（启动/回前台/定时）重置重试计数与待执行重试。
+      _powerampRetryCount = 0;
+      _cancelPowerampRetryTimer();
+    }
+    final epoch = _powerampEpoch;
+    final token = Object();
+    _powerampRefreshToken = token;
+    _lastPowerampRefreshAttempt = now;
+    bool stillCurrent() =>
+        !_disposed && epoch == _powerampEpoch && _powerampRefreshToken == token;
+    try {
+      // 先快速把旧端口改为当前端口（纯本地，不依赖网络），再按指纹决定是否重建。
+      await patchPowerampPlaylistBaseIfNeeded();
+      if (!stillCurrent()) return;
+      final client = api;
+      if (client == null) return;
+      final needRefresh = await _shouldRefreshPowerampPlaylist(client);
+      if (!stillCurrent()) return;
+      if (!needRefresh) {
+        // 曲库未变化：仅清除旧错误并重置重试状态。
+        if (powerampPlaylistError != null) {
+          powerampPlaylistError = null;
+          _notify();
+        }
+        _powerampRetryCount = 0;
+        _cancelPowerampRetryTimer();
+        return;
+      }
+      await exportPowerampPlaylist();
+      if (stillCurrent()) {
+        _powerampRetryCount = 0;
+        _cancelPowerampRetryTimer();
+      }
+    } catch (e) {
+      debugPrint('[poweramp] refresh playlist failed: $e');
+      if (stillCurrent()) {
+        // 失败不占用节流窗口，按退避自动重试；仍失败则等待下次启动/回前台。
+        if (_lastPowerampRefreshAttempt == now) {
+          _lastPowerampRefreshAttempt = null;
+        }
+        _schedulePowerampRetry();
+      }
+    }
+  }
+
+  Future<List<Track>> _fetchAllTracksForExport(ApiClient client) async {
+    final epoch = _powerampEpoch;
+    final streamProxy = proxy;
+    bool canceled() =>
+        _disposed ||
+        epoch != _powerampEpoch ||
+        api != client ||
+        proxy != streamProxy;
+    try {
+      final tracks = await fetchAllTracksForPlaylist(
+        fetchPage: (limit, offset) =>
+            client.tracks(limit: limit, offset: offset),
+        isCanceled: canceled,
+      ).timeout(
+        _powerampFetchTimeout,
+        onTimeout: () => throw const PowerampPlaylistException(
+          '拉取曲库超时，请检查网络后重试',
+        ),
+      );
+      if (canceled()) {
+        throw const PowerampPlaylistException('登录会话已切换，已取消本次导出');
+      }
+      return tracks;
+    } on PowerampPlaylistException {
+      rethrow;
+    } on TimeoutException {
+      throw const PowerampPlaylistException('拉取曲库超时，请检查网络后重试');
+    } catch (e) {
+      throw PowerampPlaylistException('拉取曲库失败：$e');
+    }
+  }
+
+  String _powerampFingerprintValue(ApiClient client, String fingerprint) =>
+      '${client.baseUrl}|${username ?? ''}|$fingerprint';
+
+  /// 判断是否需要重建播放列表：无指纹/文件不存在/曲库指纹变化时需要。
+  Future<bool> _shouldRefreshPowerampPlaylist(ApiClient client) async {
+    final cache = audioCache;
+    if (cache == null) return true;
+    await cache.ensureInitialized();
+    final stats = cache.stats;
+    if (!stats.supported || !stats.external || stats.rootPath.isEmpty) {
+      return true;
+    }
+    final exists = await powerampPlaylistFileExists(rootPath: stats.rootPath);
+    if (!exists) return true;
+    final stored = _prefs?.getString(_powerampFingerprintKey);
+    if (stored == null || stored.isEmpty) return true;
+    final current = await _currentPowerampLibraryFingerprint(client);
+    if (current == null) return false; // 会话已切换，交由上层取消本次刷新
+    return stored != _powerampFingerprintValue(client, current);
+  }
+
+  /// 用两个单条分页请求取曲库总数与首尾曲目 ID，生成轻量指纹。
+  Future<String?> _currentPowerampLibraryFingerprint(ApiClient client) async {
+    final epoch = _powerampEpoch;
+    try {
+      final first = await client.tracks(limit: 1, offset: 0);
+      if (_disposed || epoch != _powerampEpoch || api != client) return null;
+      final total = first.total < 0 ? 0 : first.total;
+      final firstId = first.tracks.isEmpty ? '' : first.tracks.first.id.trim();
+      if (total <= 1) {
+        return powerampLibraryFingerprintByIds(
+          total: total,
+          firstId: total == 0 ? '' : firstId,
+          lastId: total == 0 ? '' : firstId,
+        );
+      }
+      final last = await client.tracks(limit: 1, offset: total - 1);
+      if (_disposed || epoch != _powerampEpoch || api != client) return null;
+      final lastId = last.tracks.isEmpty ? '' : last.tracks.first.id.trim();
+      return powerampLibraryFingerprintByIds(
+        total: total,
+        firstId: firstId,
+        lastId: lastId,
+      );
+    } catch (e) {
+      if (_disposed || epoch != _powerampEpoch || api != client) return null;
+      debugPrint('[poweramp] library fingerprint check failed: $e');
+      rethrow;
     }
   }
 
@@ -501,6 +727,12 @@ class AppController extends ChangeNotifier {
   Future<void> _disposeSession() async {
     _powerampEpoch++;
     _powerampExport = null;
+    _powerampRefreshToken = null;
+    _cancelPowerampRetryTimer();
+    _powerampRetryCount = 0;
+    _powerampWatchTimer?.cancel();
+    _powerampWatchTimer = null;
+    _streamNotFoundRefreshAt = null;
     powerampPlaylistError = null;
     powerampPlaylistUpdatedAt = null;
     _lastPowerampRefreshAttempt = null;

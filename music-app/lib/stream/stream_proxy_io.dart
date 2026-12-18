@@ -37,6 +37,7 @@ class IoStreamProxy implements StreamProxy {
   HttpServer? _server;
   Future<TunnelClient?> Function()? _tunnelProvider;
   String? _baseUrl;
+  void Function(String trackId)? _onUpstreamNotFound;
 
   @override
   Future<void> start(Future<TunnelClient?> Function() tunnelProvider) async {
@@ -71,11 +72,17 @@ class IoStreamProxy implements StreamProxy {
   String get baseUrl => _baseUrl ?? '';
 
   @override
+  void setUpstreamNotFoundListener(void Function(String trackId)? listener) {
+    _onUpstreamNotFound = listener;
+  }
+
+  @override
   Future<void> stop() async {
     final server = _server;
     _server = null;
     _baseUrl = null;
     _tunnelProvider = null;
+    _onUpstreamNotFound = null;
     if (server != null) {
       await server.close(force: true);
     }
@@ -193,6 +200,16 @@ class IoStreamProxy implements StreamProxy {
       }
 
       response.statusCode = upstream.status;
+      // 上游返回 404 通常意味着播放列表里的曲目 ID 已过期（曲库重命名/重建），
+      // 通知上层触发播放列表刷新以便尽快恢复播放。
+      if (upstream.status == HttpStatus.notFound) {
+        final listener = _onUpstreamNotFound;
+        if (listener != null) {
+          try {
+            listener(trackId);
+          } catch (_) {}
+        }
+      }
 
       const passthrough = <String>[
         'content-type',

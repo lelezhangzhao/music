@@ -1,13 +1,41 @@
 import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:music_app/cache/audio_cache_io.dart';
 import 'package:music_app/models/models.dart';
 import 'package:music_app/services/poweramp_playlist.dart';
 import 'package:music_app/services/poweramp_playlist_writer_io.dart';
+import 'package:music_app/services/tunnel_client.dart';
 import 'package:music_app/stream/stream_proxy_io.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+class _NotFoundTunnel extends TunnelClient {
+  _NotFoundTunnel(this.requests);
+
+  final List<String> requests;
+
+  @override
+  Future<TunnelResponse> request(
+    String method,
+    String path, {
+    Map<String, String>? headers,
+    Uint8List? body,
+  }) async {
+    requests.add(path);
+    final state = TunnelStreamState(1);
+    unawaited(state.controller.close());
+    return TunnelResponse(
+      streamId: 1,
+      status: HttpStatus.notFound,
+      headers: const <String, String>{},
+      client: this,
+      state: state,
+    );
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -155,5 +183,169 @@ void main() {
     final rangeBytes =
         await rangeRes.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
     expect(rangeBytes, [2, 3]);
+  });
+
+  test('曲库指纹由总数与首尾曲目 ID 决定', () {
+    final tracks = [
+      const Track(id: 'a', title: 'A', artist: 'x', ext: 'mp3'),
+      const Track(id: 'b', title: 'B', artist: 'x', ext: 'mp3'),
+      const Track(id: 'c', title: 'C', artist: 'x', ext: 'mp3'),
+    ];
+    expect(powerampLibraryFingerprint(tracks), '3|a|c');
+    expect(powerampLibraryFingerprint(const []), '0||');
+    expect(
+      powerampLibraryFingerprintByIds(total: 3, firstId: 'a', lastId: 'c'),
+      powerampLibraryFingerprint(tracks),
+    );
+  });
+
+  test('并发分页拉取全库：按页序合并、重试失败页且并发受控', () async {
+    final all = List<Track>.generate(
+      11,
+      (i) => Track(id: 'id$i', title: '歌$i', artist: '歌手', ext: 'mp3'),
+    );
+    var inFlight = 0;
+    var maxInFlight = 0;
+    var failedOnce = false;
+    final requests = <int>[];
+    final tracks = await fetchAllTracksForPlaylist(
+      pageSize: 3,
+      concurrency: 3,
+      retryDelay: const Duration(milliseconds: 1),
+      fetchPage: (limit, offset) async {
+        requests.add(offset);
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+        try {
+          if (offset == 6 && !failedOnce) {
+            failedOnce = true;
+            throw Exception('temporary failure');
+          }
+          final end = (offset + limit) > all.length
+              ? all.length
+              : offset + limit;
+          final slice =
+              offset >= all.length ? <Track>[] : all.sublist(offset, end);
+          return TrackPage(
+            tracks: slice,
+            total: all.length,
+            limit: limit,
+            offset: offset,
+            agent: null,
+          );
+        } finally {
+          inFlight--;
+        }
+      },
+    );
+    expect(tracks.map((t) => t.id).toList(), all.map((t) => t.id).toList());
+    expect(requests.where((o) => o == 6).length, 2);
+    expect(maxInFlight, greaterThan(1));
+    expect(maxInFlight, lessThanOrEqualTo(3));
+  });
+
+  test('分页拉取按 ID 去重并跳过空 ID', () async {
+    final pages = <int, List<Track>>{
+      0: const [
+        Track(id: 'a', title: 'A', artist: '', ext: 'mp3'),
+        Track(id: '', title: '空', artist: '', ext: 'mp3'),
+        Track(id: 'b', title: 'B', artist: '', ext: 'mp3'),
+      ],
+      2: const [
+        Track(id: 'b', title: 'B2', artist: '', ext: 'mp3'),
+        Track(id: 'c', title: 'C', artist: '', ext: 'mp3'),
+      ],
+    };
+    final tracks = await fetchAllTracksForPlaylist(
+      pageSize: 2,
+      concurrency: 2,
+      retryDelay: const Duration(milliseconds: 1),
+      fetchPage: (limit, offset) async => TrackPage(
+        tracks: pages[offset] ?? const [],
+        total: 5,
+        limit: limit,
+        offset: offset,
+        agent: null,
+      ),
+    );
+    expect(tracks.map((t) => t.id).toList(), ['a', 'b', 'c']);
+  });
+
+  test('分页拉取可被取消', () async {
+    var canceled = false;
+    await expectLater(
+      fetchAllTracksForPlaylist(
+        pageSize: 2,
+        concurrency: 2,
+        retryDelay: const Duration(milliseconds: 1),
+        isCanceled: () => canceled,
+        fetchPage: (limit, offset) async {
+          canceled = true;
+          return TrackPage(
+            tracks: const [
+              Track(id: 'a', title: 'A', artist: '', ext: 'mp3'),
+            ],
+            total: 10,
+            limit: limit,
+            offset: offset,
+            agent: null,
+          );
+        },
+      ),
+      throwsA(isA<PowerampPlaylistException>()),
+    );
+  });
+
+  test('分页拉取重试耗尽后抛出 PowerampPlaylistException', () async {
+    await expectLater(
+      fetchAllTracksForPlaylist(
+        pageSize: 2,
+        concurrency: 2,
+        maxAttempts: 2,
+        retryDelay: const Duration(milliseconds: 1),
+        fetchPage: (limit, offset) async {
+          throw Exception('boom');
+        },
+      ),
+      throwsA(
+        isA<PowerampPlaylistException>().having(
+          (e) => e.message,
+          'message',
+          contains('拉取曲库失败'),
+        ),
+      ),
+    );
+  });
+
+  test('流代理上游 404 时回调通知曲目 ID 失效', () async {
+    final tmp = await Directory.systemTemp.createTemp('stream_proxy_404_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final proxy = IoStreamProxy();
+    final requests = <String>[];
+    final missing = <String>[];
+    proxy.setUpstreamNotFoundListener(missing.add);
+    await proxy.start(() async => _NotFoundTunnel(requests));
+    addTearDown(() async {
+      await proxy.stop();
+    });
+    final savedOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = savedOverrides);
+    final client = HttpClient();
+    addTearDown(client.close);
+
+    final req = await client.getUrl(
+      Uri.parse('${proxy.baseUrl}/stream/oldtrackid.mp3'),
+    );
+    final res = await req.close();
+    expect(res.statusCode, HttpStatus.notFound);
+    await res.drain<void>();
+    expect(requests, ['/stream/oldtrackid']);
+    expect(missing, ['oldtrackid']);
   });
 }

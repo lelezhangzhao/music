@@ -84,6 +84,9 @@ class WebStreamProxy implements StreamProxy {
   String get baseUrl => '';
 
   @override
+  void setUpstreamNotFoundListener(void Function(String trackId)? listener) {}
+
+  @override
   Future<void> stop() async {
     _tunnelProvider = null;
     final active = _active.values.toList();

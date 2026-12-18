@@ -13,5 +13,8 @@ abstract class StreamProxy {
   /// 本地流代理的基地址（如 http://127.0.0.1:端口）；未就绪或 Web 端返回空字符串。
   String get baseUrl;
 
+  /// 注册上游流返回 404 时的回调（曲目 ID 已失效，如曲库重命名后播放列表过期）。
+  void setUpstreamNotFoundListener(void Function(String trackId)? listener) {}
+
   Future<void> stop();
 }

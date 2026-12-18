@@ -17,5 +17,8 @@ class _UnsupportedStreamProxy implements StreamProxy {
   String get baseUrl => '';
 
   @override
+  void setUpstreamNotFoundListener(void Function(String trackId)? listener) {}
+
+  @override
   Future<void> stop() async {}
 }
