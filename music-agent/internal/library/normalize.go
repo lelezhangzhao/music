@@ -82,12 +82,21 @@ var junkTitleExact = map[string]bool{
 	"未知": true, "未知歌曲": true, "untitled": true, "track": true, "unknown": true,
 }
 
-// fixMojibake repairs two common Chinese mojibake patterns:
+// fixMojibake repairs common Chinese mojibake patterns:
+//  0. Raw GBK bytes stored as an invalid UTF-8 string (ID3v1 tags/filenames).
 //  1. GBK bytes decoded as Latin-1 (e.g. "¿¨Â·Àï" -> "卡路里").
 //  2. Latin-1 bytes decoded as GBK (e.g. "Se駉rita" -> "Señorita").
 func fixMojibake(s string) string {
 	if s == "" {
 		return s
+	}
+	if !utf8.ValidString(s) {
+		if decoded, err := simplifiedchinese.GB18030.NewDecoder().Bytes([]byte(s)); err == nil {
+			out := string(decoded)
+			if utf8.ValidString(out) && !strings.ContainsRune(out, utf8.RuneError) && hasHanRune(out) {
+				s = out
+			}
+		}
 	}
 	runes := []rune(s)
 	allLatin1 := true
@@ -129,6 +138,10 @@ func fixMojibake(s string) string {
 		}
 	}
 	// Case 2: recover Latin-1 text that was decoded through GBK.
+	// Only a single CJK character can come from a Latin-1 byte pair, and the
+	// recovered Latin-1 text must not contain consecutive high bytes; otherwise
+	// valid "中文+ASCII" strings such as "刘悦spam" would be re-encoded into
+	// mojibake ("ÁõÔÃspam").
 	cjk := 0
 	asciiLetters := 0
 	for _, r := range s {
@@ -138,12 +151,13 @@ func fixMojibake(s string) string {
 			asciiLetters++
 		}
 	}
-	if cjk > 0 && cjk <= 2 && asciiLetters >= 3 {
+	if cjk == 1 && asciiLetters >= 3 {
 		encoded, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte(s))
 		if err == nil {
 			fixedRunes := make([]rune, len(encoded))
 			fixedAscii := 0
 			hasHan := false
+			consecutiveHigh := false
 			for i, b := range encoded {
 				r := rune(b)
 				fixedRunes[i] = r
@@ -152,8 +166,11 @@ func fixMojibake(s string) string {
 				} else if r < 0x80 && unicode.IsLetter(r) {
 					fixedAscii++
 				}
+				if i > 0 && b >= 0x80 && encoded[i-1] >= 0x80 {
+					consecutiveHigh = true
+				}
 			}
-			if !hasHan && fixedAscii >= 3 {
+			if !hasHan && !consecutiveHigh && fixedAscii >= 3 {
 				latinLettersOnly := true
 				for _, r := range fixedRunes {
 					if r >= 0x80 && !unicode.IsLetter(r) {
@@ -183,6 +200,19 @@ func fixMojibake(s string) string {
 		}
 	}
 	return s
+}
+
+func hasHanRune(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasReplacementChar(s string) bool {
+	return strings.ContainsRune(s, utf8.RuneError)
 }
 
 func hasJunk(s string) bool {
@@ -518,6 +548,9 @@ func containsDigit(s string) bool {
 
 func isBadTitle(t string) bool {
 	if strings.TrimSpace(t) == "" {
+		return true
+	}
+	if hasReplacementChar(t) {
 		return true
 	}
 	if junkTitleExact[strings.ToLower(strings.TrimSpace(t))] {

@@ -112,25 +112,96 @@ func isPureMusic(title, artist, album, genre, category string) bool {
 // inferLang assigns a language from metadata and optional lyrics hints.
 // It returns "未知" when there is not enough evidence to guess.
 func inferLang(title, artist, album, genre, category, lyricsStatus, lyricsLines string) string {
+	return resolveTrackLang("", title, artist, album, genre, category, lyricsStatus, lyricsLines)
+}
+
+// resolveTrackLang determines a track's language from its actual text instead
+// of trusting the source site's annotation. The site category is only used for
+// the pure-music bucket; siteLang is a fallback and a tie-breaker for specific
+// labels such as Cantonese/Japanese/Korean.
+func resolveTrackLang(siteLang, title, artist, album, genre, category, lyricsStatus, lyricsLines string) string {
+	site := normalizeLang(siteLang)
 	if isPureMusic(title, artist, album, genre, category) {
 		return LangPure
 	}
 	if strings.TrimSpace(lyricsStatus) == "instrumental" {
 		return LangPure
 	}
-	hintText := strings.Join([]string{category, title, album, genre, artist}, " ")
+	hintText := strings.Join([]string{title, album, genre, artist}, " ")
 	for _, p := range explicitLangPatterns {
 		if p.re.MatchString(hintText) {
 			return p.lang
 		}
 	}
-	if l := langFromLyrics(lyricsStatus, lyricsLines); l != "" {
+	metaText := strings.Join([]string{title, artist, album}, " ")
+	if l := detectStrongScript(metaText); l != "" {
 		return l
 	}
-	if l := detectScriptLang(strings.Join([]string{title, artist, album}, " "), false); l != "" {
+	if l := langFromLyrics(lyricsStatus, lyricsLines); l != "" && l != LangUnknown {
+		// Cantonese lyrics are often written in standard Chinese characters, so
+		// Mandarin/English lyric detection must not overwrite a Cantonese label.
+		if site != LangCantonese || (l != LangChinese && l != LangEnglish) {
+			return l
+		}
+	}
+	switch site {
+	case LangCantonese:
+		return LangCantonese
+	case LangJapanese, LangKorean:
+		return site
+	}
+	if l := detectScriptLang(metaText, false); l != "" {
 		return l
+	}
+	if site != "" {
+		return site
 	}
 	return LangUnknown
+}
+
+// detectStrongScript reports scripts that unambiguously identify a language.
+func detectStrongScript(text string) string {
+	var kana, hangul int
+	for _, r := range text {
+		switch {
+		case unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r):
+			kana++
+		case unicode.Is(unicode.Hangul, r):
+			hangul++
+		}
+	}
+	if kana > 0 {
+		return LangJapanese
+	}
+	if hangul > 0 {
+		return LangKorean
+	}
+	return ""
+}
+
+// remapLangCategory keeps the site's language-like category buckets consistent
+// with the recomputed language. Editorial categories (无损专区/车载DJ/etc.) are
+// preserved as-is.
+func remapLangCategory(category, lang string) string {
+	switch category {
+	case LangChinese, "欧美", "日韩", LangCantonese:
+	default:
+		return category
+	}
+	switch lang {
+	case LangChinese:
+		return LangChinese
+	case LangCantonese:
+		return LangCantonese
+	case LangEnglish:
+		return "欧美"
+	case LangJapanese, LangKorean:
+		return "日韩"
+	case LangPure:
+		return LangPure
+	default:
+		return category
+	}
 }
 
 func detectScriptLang(text string, lyrics bool) string {

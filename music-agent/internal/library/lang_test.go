@@ -46,8 +46,8 @@ func TestBuildTrackFolderMetaOnlyInheritsLangCategory(t *testing.T) {
 	if albumTrack.Artist == "合集歌手" {
 		t.Errorf("album track artist overwritten: %q", albumTrack.Artist)
 	}
-	if albumTrack.Lang != LangChinese || albumTrack.Category != "无损专区" {
-		t.Errorf("album track lang/category not inherited: %q/%q", albumTrack.Lang, albumTrack.Category)
+	if albumTrack.Lang != LangEnglish || albumTrack.Category != "无损专区" {
+		t.Errorf("album track lang/category wrong: %q/%q", albumTrack.Lang, albumTrack.Category)
 	}
 	if albumTrack.RID != "60272" {
 		t.Errorf("album track rid=%q, want 60272", albumTrack.RID)
@@ -57,8 +57,8 @@ func TestBuildTrackFolderMetaOnlyInheritsLangCategory(t *testing.T) {
 	if dirTrack.Title != "song name" || dirTrack.Artist == "音乐合集" {
 		t.Errorf("dir track metadata overwritten: title=%q artist=%q", dirTrack.Title, dirTrack.Artist)
 	}
-	if dirTrack.Lang != LangChinese || dirTrack.Category != "华语" {
-		t.Errorf("dir track lang/category not inherited: %q/%q", dirTrack.Lang, dirTrack.Category)
+	if dirTrack.Lang != LangEnglish || dirTrack.Category != "欧美" {
+		t.Errorf("dir track lang/category wrong: %q/%q", dirTrack.Lang, dirTrack.Category)
 	}
 
 	fileMetaTrack := l.buildTrack("c", "62935/3105_He's a Pirate.flac", "/nonexistent/3105_He's a Pirate.flac", "flac", 1, 1)
@@ -151,6 +151,102 @@ func TestFixTagText(t *testing.T) {
 		if got := fixTagText(in); got != want {
 			t.Errorf("fixTagText(%q)=%q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestResolveTrackLangIgnoresSiteTags(t *testing.T) {
+	cases := []struct {
+		name       string
+		site       string
+		title      string
+		artist     string
+		category   string
+		lyricsSt   string
+		lyrics     string
+		want       string
+	}{
+		{"site chinese but hangul title", "华语", "세븐틴", "SEVENTEEN", "华语", "", "", LangKorean},
+		{"site chinese but kana title", "华语", "シオン", "Islet", "华语", "", "", LangJapanese},
+		{"site chinese but latin only", "华语", "pretty girl", "cheat codes", "华语", "", "", LangEnglish},
+		{"site chinese and chinese title", "华语", "爱的画卷", "00回忆带", "华语", "", "", LangChinese},
+		{"cantonese site keeps against mandarin lyrics", "粤语", "珍惜", "甄妮", "粤语", "ok",
+			`[{"time_ms":0,"text":"你好吗 我很好 谢谢你的爱"}]`, LangCantonese},
+		{"cantonese site overridden by kana", "粤语", "シオン", "Islet", "粤语", "", "", LangJapanese},
+		{"japanese site keeps latin title without lyrics", "日语", "Ref:rain", "Aimer", "日韩", "not_found", "", LangJapanese},
+		{"japanese site corrected by mandarin lyrics", "日语", "Hello", "Singer", "日韩", "ok",
+			`[{"time_ms":0,"text":"你好吗 我很好 谢谢你的爱"}]`, LangChinese},
+		{"site english corrected by chinese metadata", "英语", "一路生花", "温奕心", "欧美", "", "", LangChinese},
+		{"unrecognized lyrics fall back to metadata", "华语", "空心", "光泽", "华语", "ok",
+			`[{"time_ms":0,"text":"मेरे साथिया, सो ना जाना कहीं"}]`, LangChinese},
+		{"site chinese latin title becomes english", "华语", "Crime Scene", "1 Revolution Music", "华语", "", "", LangEnglish},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := resolveTrackLang(c.site, c.title, c.artist, "", "", c.category, c.lyricsSt, c.lyrics)
+			if got != c.want {
+				t.Fatalf("resolveTrackLang=%q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestRemapLangCategory(t *testing.T) {
+	cases := []struct {
+		category, lang, want string
+	}{
+		{"华语", LangKorean, "日韩"},
+		{"华语", LangJapanese, "日韩"},
+		{"华语", LangEnglish, "欧美"},
+		{"华语", LangCantonese, "粤语"},
+		{"华语", LangChinese, "华语"},
+		{"华语", LangPure, "纯音乐"},
+		{"欧美", LangChinese, "华语"},
+		{"日韩", LangEnglish, "欧美"},
+		{"粤语", LangChinese, "华语"},
+		{"无损专区", LangEnglish, "无损专区"},
+		{"车载DJ", LangChinese, "车载DJ"},
+		{"", LangChinese, ""},
+	}
+	for _, c := range cases {
+		if got := remapLangCategory(c.category, c.lang); got != c.want {
+			t.Errorf("remapLangCategory(%q, %q)=%q, want %q", c.category, c.lang, got, c.want)
+		}
+	}
+}
+
+func TestFixMojibakePreservesValidChinese(t *testing.T) {
+	cases := map[string]string{
+		"ÁõÔÃspam": "刘悦spam",
+		"MICÄÐÍÅ":  "MIC男团",
+		"CoCoÀîçä": "CoCo李玟",
+		"ÍõºØAres": "王贺Ares",
+		"刘悦spam":   "刘悦spam",
+		"MIC男团":    "MIC男团",
+		"CoCo李玟":   "CoCo李玟",
+		"周Ares":     "周Ares",
+		"Se駉rita":   "Señorita",
+	}
+	for in, want := range cases {
+		if got := fixTagText(in); got != want {
+			t.Errorf("fixTagText(%q)=%q, want %q", in, got, want)
+		}
+	}
+	rawGBK := string([]byte{0xbd, 0xb2, 0xb2, 0xbb, 0xb3, 0xf6, 0xd4, 0xd9, 0xbc, 0xfb})
+	if got := fixTagText(rawGBK); got != "讲不出再见" {
+		t.Errorf("fixTagText(raw GBK)=%q, want 讲不出再见", got)
+	}
+}
+
+func TestResolveMetaReplacementFallsBackToExcel(t *testing.T) {
+	meta := &ExcelMeta{
+		RawTitle: "讲不出再见 - 谭咏麟.mp3", RawStem: "讲不出再见 - 谭咏麟",
+		RawArtist: "谭咏麟", Lang: "华语", Category: "华语",
+	}
+	bad := "\ufffd\ufffd\ufffd - \ufffd\ufffd.mp3"
+	tg := embeddedTags{Title: "\ufffd\ufffd\ufffd", Artist: "\ufffd\ufffd"}
+	title, artist, _ := resolveMeta("54364_"+bad, "54364_"+bad, tg, meta, nil, nil)
+	if title != "讲不出再见" || artist != "谭咏麟" {
+		t.Errorf("title/artist=%q/%q, want 讲不出再见/谭咏麟", title, artist)
 	}
 }
 

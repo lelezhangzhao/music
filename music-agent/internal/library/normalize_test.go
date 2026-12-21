@@ -650,11 +650,37 @@ func TestScanPersistsFolderMeta(t *testing.T) {
 	if _, err := lib.Scan(); err != nil {
 		t.Fatalf("scan: %v", err)
 	}
+	tracks := lib.AllTracks()
+	if len(tracks) != 2 {
+		t.Fatalf("tracks=%d, want 2", len(tracks))
+	}
+	for _, tr := range tracks {
+		if tr.Artist != "王歌手" || (tr.Title != "歌1" && tr.Title != "歌2") {
+			t.Errorf("track=%q/%q, want 歌1|歌2/王歌手", tr.Title, tr.Artist)
+		}
+	}
+	for _, name := range []string{"歌1 - 王歌手.mp3", "歌2 - 王歌手.mp3"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("canonical file %q missing: %v", name, err)
+		}
+	}
 	var orient string
 	if err := lib.DB().QueryRow(`SELECT orient FROM folder_meta WHERE top = ?`, "合集").Scan(&orient); err != nil {
 		t.Fatalf("folder_meta missing: %v", err)
 	}
-	if orient != "left" {
-		t.Errorf("folder orient=%q, want left", orient)
+	if orient != "right" {
+		t.Errorf("folder orient=%q, want right after canonical rename", orient)
+	}
+	res, err := lib.Scan()
+	if err != nil {
+		t.Fatalf("second scan: %v", err)
+	}
+	if !res.Empty() {
+		t.Fatalf("second scan should be empty, got added=%d updated=%d removed=%d", len(res.Added), len(res.Updated), len(res.Removed))
+	}
+	for _, tr := range lib.AllTracks() {
+		if tr.Artist != "王歌手" || (tr.Title != "歌1" && tr.Title != "歌2") {
+			t.Errorf("after rescan track=%q/%q, want 歌1|歌2/王歌手", tr.Title, tr.Artist)
+		}
 	}
 }

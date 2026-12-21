@@ -27,7 +27,7 @@ const schemaVersion = "3"
 
 // trackBuildVersion is bumped whenever buildTrack output changes so that the
 // next Scan rebuilds metadata from files without wiping the tracks table.
-const trackBuildVersion = "7"
+const trackBuildVersion = "9"
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tracks (
@@ -558,6 +558,21 @@ func (l *Library) Scan() (ScanResult, error) {
 		w.title, w.artist, w.src = resolveMeta(w.f.rel, w.f.base, w.tags, meta, fin, w.ov)
 	}
 
+	// Canonical names are always written in "歌名 - 歌手" order, so once a
+	// folder's files are re-resolved its stored orientation must reflect that.
+	// Otherwise the next rebuild would parse the canonical names as
+	// "歌手 - 歌名" and rename them back (also swapping title/artist).
+	for _, w := range works {
+		if w.reusable || !w.f.nested {
+			continue
+		}
+		if fi, ok := folders[w.f.top]; ok {
+			fi.Orient = "right"
+			folders[w.f.top] = fi
+			newFolders[w.f.top] = fi
+		}
+	}
+
 	items := make([]nameItem, len(works))
 	for i, w := range works {
 		it := nameItem{oldRel: w.f.rel, dir: w.f.dir, ext: w.f.origExt}
@@ -775,17 +790,16 @@ func (l *Library) assembleTrack(id, rel, title, artist string, tg embeddedTags, 
 	} else {
 		rid = filenameRID(rel)
 	}
-	lang, category := "", ""
+	siteLang, category := "", ""
 	if meta != nil {
-		lang = meta.Lang
+		siteLang = meta.Lang
 		category = meta.Category
 	}
-	lang = normalizeLang(lang)
+	siteLang = normalizeLang(siteLang)
 	category = strings.TrimSpace(category)
-	if lang == "" {
-		lyricsStatus, lyricsLines := l.lyricsHint(lyricsID)
-		lang = inferLang(title, artist, tg.Album, tg.Genre, category, lyricsStatus, lyricsLines)
-	}
+	lyricsStatus, lyricsLines := l.lyricsHint(lyricsID)
+	lang := resolveTrackLang(siteLang, title, artist, tg.Album, tg.Genre, category, lyricsStatus, lyricsLines)
+	category = remapLangCategory(category, lang)
 	tags := deriveTags(title, artist, tg.Album, tg.Genre, category, lang, rel)
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(rel), "."))
 	return model.Track{

@@ -138,6 +138,9 @@ func resolveMeta(rel, base string, tg embeddedTags, meta *ExcelMeta, fin *folder
 	rawStemFull := cleanTitle(stemOf(rawName))
 
 	ta := cleanArtist(tg.Artist, false)
+	if hasReplacementChar(ta) {
+		ta = ""
+	}
 	tt := cleanTagTitle(tg.Title, tg.Artist, rawStemFull)
 	ttSuspect := false
 	if tt != "" {
@@ -280,6 +283,9 @@ func resolveMeta(rel, base string, tg embeddedTags, meta *ExcelMeta, fin *folder
 			if isBadTitle(t) {
 				score -= 12
 			}
+			if hasReplacementChar(a) {
+				score -= 12
+			}
 			if a == "" {
 				score -= 5
 			} else {
@@ -379,7 +385,7 @@ func resolveMeta(rel, base string, tg embeddedTags, meta *ExcelMeta, fin *folder
 	}
 	title = cleanTitle(title)
 	if isBadTitle(title) {
-		if alt := cleanTitle(stemOf(rawName)); alt != "" {
+		if alt := cleanTitle(stemOf(rawName)); alt != "" && !isBadTitle(alt) {
 			title = alt
 		}
 	}
