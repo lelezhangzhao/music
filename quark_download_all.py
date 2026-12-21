@@ -47,6 +47,8 @@ SAVE_BATCH = 50
 _lock = threading.Lock()
 _counters = {"done": 0, "failed": 0, "gone": 0, "files": 0, "bytes": 0, "todo": 0, "total": 0}
 _auth_bad = threading.Event()
+_disk_full = threading.Event()
+_min_free_bytes = [0]
 _start_time = time.time()
 _downloaded_bytes = [0]
 _session_done = [0]
@@ -78,6 +80,22 @@ class RetryableError(Exception):
 
 class AuthError(Exception):
     pass
+
+
+class DiskFullError(Exception):
+    pass
+
+
+class SkipShareError(Exception):
+    pass
+
+
+def free_bytes(path):
+    try:
+        st = os.statvfs(path)
+        return st.f_bavail * st.f_frsize
+    except OSError:
+        return None
 
 
 def load_cookie_pairs():
@@ -443,10 +461,20 @@ def download_one(s, url, path):
                 r.close()
                 raise RetryableError("下载HTTP %s" % r.status_code)
             mode = "ab" if (r.status_code == 206 and existing > 0) else "wb"
+            checked = 0
             with open(part, mode) as f:
                 for chunk in r.iter_content(chunk_size=256 * 1024):
                     if not chunk:
                         continue
+                    if _min_free_bytes[0] > 0:
+                        checked += len(chunk)
+                        if checked >= 8 * 1024 * 1024:
+                            checked = 0
+                            fb = free_bytes(os.path.dirname(path))
+                            if fb is not None and fb < _min_free_bytes[0]:
+                                r.close()
+                                raise DiskFullError("可用空间不足（剩余 %.2fGB，保留 %.2fGB）" % (
+                                    fb / 1e9, _min_free_bytes[0] / 1e9))
                     f.write(chunk)
                     with _lock:
                         _downloaded_bytes[0] += len(chunk)
@@ -456,6 +484,8 @@ def download_one(s, url, path):
             os.replace(part, path)
             return os.path.getsize(path)
         except AuthError:
+            raise
+        except DiskFullError:
             raise
         except Exception as e:
             if attempt == 3:
@@ -479,6 +509,12 @@ def prepare_share(s, rid, url):
 
 def download_share(s, rid, pwd_id, stoken, files, target_fid, dest_dir, single_batch=True):
     """下载已解析好的分享文件，返回 done 记录 dict"""
+    if _min_free_bytes[0] > 0:
+        need = sum(int(f.get("size") or 0) for f in files)
+        fb = free_bytes(dest_dir)
+        if fb is not None and need > 0 and need > fb - _min_free_bytes[0]:
+            raise SkipShareError("分享过大跳过（需要 %.2fGB，可用 %.2fGB，保留 %.2fGB）" % (
+                need / 1e9, fb / 1e9, _min_free_bytes[0] / 1e9))
     total_saved = []
     local_files = []
     total_bytes = 0
@@ -624,11 +660,17 @@ def main():
     ap.add_argument("--state-file", default=STATE_FILE)
     ap.add_argument("--large-threshold-mb", type=float, default=100.0,
                     help="单分享总大小达到该值视为大文件，默认100MB")
+    ap.add_argument("--min-free-gb", type=float, default=10.0,
+                    help="磁盘可用空间低于该值时暂停下载，默认10GB；0 表示不检查")
     args = ap.parse_args()
 
     PROGRESS_FILE = args.progress_file
     LOG = args.log_file
     STATE_FILE = args.state_file
+
+    _min_free_bytes[0] = int(args.min_free_gb * 1e9) if args.min_free_gb > 0 else 0
+    if _min_free_bytes[0] > 0:
+        log("磁盘空间保护: 可用空间低于 %.1fGB 时暂停或跳过放不下的分享" % args.min_free_gb)
 
     DIRECT_MODE[0] = (args.mode == "direct")
     log("模式=%s" % ("direct(分享直链，不转存)" if DIRECT_MODE[0] else "save(先转存网盘再下载)"))
@@ -700,7 +742,7 @@ def main():
         """返回 ("large"|"pending", item) 或 (None, None)；large 任务已占好并发名额"""
         with work_cond:
             while True:
-                if _auth_bad.is_set():
+                if _auth_bad.is_set() or _disk_full.is_set():
                     return None, None
                 small_phase = bool(pending_q) or sched["pending_inflight"] > 0
                 limit = large_limit_while_small if small_phase else args.workers
@@ -749,7 +791,7 @@ def main():
     def worker(wid):
         time.sleep(wid * 0.8)
         s = make_session()
-        while not _auth_bad.is_set():
+        while not _auth_bad.is_set() and not _disk_full.is_set():
             task_type, it = next_task()
             if it is None:
                 return
@@ -762,7 +804,7 @@ def main():
 
             if task_type == "large":
                 try:
-                    while attempts < args.max_retries and not _auth_bad.is_set():
+                    while attempts < args.max_retries and not _auth_bad.is_set() and not _disk_full.is_set():
                         attempts += 1
                         try:
                             rec = process_share(s, rid, it.get("title", ""), it["url"], target_fid, args.dest)
@@ -770,6 +812,15 @@ def main():
                         except AuthError as e:
                             log("认证失效，停止: %s" % e)
                             _auth_bad.set()
+                            rec = None
+                            break
+                        except SkipShareError as e:
+                            log("[w%d] 跳过 id=%s %s" % (wid, rid, e))
+                            rec = "skipped"
+                            break
+                        except DiskFullError as e:
+                            log("[w%d] id=%s 磁盘空间不足，暂停: %s" % (wid, rid, e))
+                            _disk_full.set()
                             rec = None
                             break
                         except Exception as e:
@@ -781,6 +832,13 @@ def main():
                             large_q.appendleft(it)
                             work_cond.notify_all()
                         return
+                    if rec is None and _disk_full.is_set():
+                        with work_cond:
+                            large_q.appendleft(it)
+                            work_cond.notify_all()
+                        return
+                    if rec == "skipped":
+                        continue
                     rec, done_now = save_record(rid, rec, attempts)
                     log_and_progress(wid, rec, done_now, s)
                 finally:
@@ -792,7 +850,7 @@ def main():
             # task_type == "pending": 先判断大小，小文件直接下；大文件转入 large_q 排队
             pending_released = False
             try:
-                while attempts < args.max_retries and not _auth_bad.is_set():
+                while attempts < args.max_retries and not _auth_bad.is_set() and not _disk_full.is_set():
                     attempts += 1
                     try:
                         prep = prepare_share(s, rid, it["url"])
@@ -801,6 +859,13 @@ def main():
                             break
                         pwd_id, stoken, files = prep
                         total_size = sum(int(f.get("size") or 0) for f in files)
+                        if _min_free_bytes[0] > 0:
+                            fb = free_bytes(args.dest)
+                            if fb is not None and total_size > 0 and total_size > fb - _min_free_bytes[0]:
+                                log("[w%d] 跳过 id=%s 分享过大（需要 %.2fGB，可用 %.2fGB）" % (
+                                    wid, rid, total_size / 1e9, fb / 1e9))
+                                rec = "skipped"
+                                break
                         if large_threshold > 0 and total_size >= large_threshold:
                             with work_cond:
                                 sched["pending_inflight"] -= 1
@@ -816,13 +881,27 @@ def main():
                         _auth_bad.set()
                         rec = None
                         break
+                    except SkipShareError as e:
+                        log("[w%d] 跳过 id=%s %s" % (wid, rid, e))
+                        rec = "skipped"
+                        break
+                    except DiskFullError as e:
+                        log("[w%d] id=%s 磁盘空间不足，暂停: %s" % (wid, rid, e))
+                        _disk_full.set()
+                        rec = None
+                        break
                     except Exception as e:
                         log("[w%d] id=%s 第%d次失败: %s" % (wid, rid, attempts, str(e)[:200]))
                         rec = None
                         time.sleep(1.5 * attempts)
-                if rec == "deferred":
+                if rec in ("deferred", "skipped"):
                     continue
                 if rec is None and _auth_bad.is_set():
+                    with work_cond:
+                        pending_q.appendleft(it)
+                        work_cond.notify_all()
+                    return
+                if rec is None and _disk_full.is_set():
                     with work_cond:
                         pending_q.appendleft(it)
                         work_cond.notify_all()
@@ -836,10 +915,10 @@ def main():
                         work_cond.notify_all()
 
     def reporter():
-        while not _auth_bad.is_set() and not all(t is None for t in threads):
+        while not _auth_bad.is_set() and not _disk_full.is_set() and not all(t is None for t in threads):
             write_progress({"state": "running"})
             time.sleep(5)
-        write_progress({"state": "stopped" if _auth_bad.is_set() else "finished"})
+        write_progress({"state": "paused_space" if _disk_full.is_set() else ("stopped" if _auth_bad.is_set() else "finished")})
 
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(args.workers)]
     rep = threading.Thread(target=reporter, daemon=True)
@@ -849,11 +928,16 @@ def main():
     for t in threads:
         while t.is_alive():
             t.join(timeout=5)
-            write_progress({"state": "running"})
-    write_progress({"state": "auth_failed" if _auth_bad.is_set() else "finished"})
+            if not _disk_full.is_set():
+                write_progress({"state": "running"})
+    final_state = "auth_failed" if _auth_bad.is_set() else ("paused_space" if _disk_full.is_set() else "finished")
+    write_progress({"state": final_state})
     if _auth_bad.is_set():
         log("因认证失效中止，请重新扫码登录后重跑本脚本即可断点续传。")
         sys.exit(3)
+    if _disk_full.is_set():
+        log("磁盘可用空间不足（低于保留阈值 %.1fGB），已暂停；清理空间后重跑本脚本即可断点续传。" % args.min_free_gb)
+        sys.exit(4)
     log("全部完成: done=%d gone=%d failed=%d 本次下载=%.2fGB" % (
         _counters["done"], _counters["gone"], _counters["failed"], _downloaded_bytes[0] / 1e9))
 
