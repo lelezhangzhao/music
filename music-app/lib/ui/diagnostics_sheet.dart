@@ -540,7 +540,7 @@ class _DiagnosticsSheetState extends State<DiagnosticsSheet> {
             ),
           ),
           subtitle: const Text(
-            '中继链路下重曲目按 128K low 变体播放/回填',
+            '中继链路下收藏重曲目按 128K low 变体播放（非收藏一律 128K）',
             style: TextStyle(fontSize: 11, color: AppColors.textSecondary),
           ),
           value: policy.relayLowBitrate,

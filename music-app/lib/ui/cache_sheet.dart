@@ -397,7 +397,9 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
                 SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    '中继省流的歌曲会先缓存 128K 省流版、完整后再后台缓存高码率原文件；'
+                    '收藏歌曲会利用空闲时段（暂停/未播放）后台缓存原码率；'
+                    '未收藏歌曲统一缓存 128K 省流版（含每日推荐预取），'
+                    '本身 ≤192K 的轻曲目直接缓存原文件；'
                     '超过总上限时优先删除高码率原文件，省流 128K 有独立配额（默认 5 GB），'
                     '同曲已缓存原文件后超过 7 天未命中的 128K 副本会自动清理；'
                     '正在播放与预取中的歌曲不会被清理。',
@@ -624,7 +626,7 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
                 ),
                 SizedBox(height: 3),
                 Text(
-                  '播放当日推荐列表时提前缓存下一首（先 128K 保底，再后台缓存原文件），切换下一首更流畅。',
+                  '播放当日推荐列表时提前缓存下一首（非收藏重曲目缓存 128K 省流版，轻曲目直接缓存原文件），切换下一首更流畅。',
                   style: TextStyle(
                     fontSize: 11.5,
                     height: 1.35,

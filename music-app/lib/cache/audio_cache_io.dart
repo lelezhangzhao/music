@@ -117,6 +117,10 @@ class IoAudioCache extends AudioCache {
   final Map<String, String> _queueModes = <String, String>{};
   final Map<String, int> _queuePriorities = <String, int>{};
 
+  /// 收藏曲目原码率的空闲下载：仅在未播放/暂停时调度，播放开始后挂起。
+  final Set<String> _queueIdle = <String>{};
+  int _idleGeneration = 0;
+
   /// 下一首预取独立队列；[_pump] 综合优先级与普通队列串行调度。
   final LinkedHashMap<String, Track> _prefetchQueue = LinkedHashMap<String, Track>();
   final Map<String, Future<TunnelClient?> Function()> _prefetchProviders =
@@ -571,7 +575,12 @@ class IoAudioCache extends AudioCache {
 
   @override
   void setPlaybackActive(bool active) {
+    final wasActive = _playbackActive;
     _playbackActive = active;
+    if (!active && wasActive) {
+      // 暂停/停止后恢复收藏原码率的空闲下载。
+      unawaited(_pump());
+    }
   }
 
   @override
@@ -592,15 +601,11 @@ class IoAudioCache extends AudioCache {
     }());
   }
 
-  /// 缓存变体计划：中继/强制省流的重曲目先低码率保底，再后台补原文件，
-  /// 下次起播可直接命中本地高码率原文件；其它情况只缓存原文件。
-  List<String> _variantsToCache(Track track, StreamPolicy? policy) {
-    final needsLow = StreamPolicy.trackNeedsLow(track);
-    final preferLow = needsLow &&
-        policy != null &&
-        (policy.forceLow || (policy.relay && policy.relayLowBitrate));
-    if (preferLow && policy.transcodeSupported) {
-      return const <String>[cacheVariantLow128, cacheVariantOrig];
+  /// 非收藏曲目的缓存变体：重曲目只缓存 128K 省流版，本身 ≤192K 的轻曲目
+  /// 直接缓存原文件（码率已接近 128K，无需二次转码）。
+  List<String> _nonFavoriteVariants(Track track) {
+    if (StreamPolicy.trackNeedsLow(track)) {
+      return const <String>[cacheVariantLow128];
     }
     return const <String>[cacheVariantOrig];
   }
@@ -611,7 +616,12 @@ class IoAudioCache extends AudioCache {
     StreamPolicy? policy,
   ) {
     final mode = (policy?.relay ?? false) ? 'relay' : '';
-    for (final variant in _variantsToCache(track, policy)) {
+    if (isFavoriteTrack(track.id)) {
+      // 收藏曲目只下载原码率，且仅在空闲时下载。
+      _enqueueOrigOnIdle(track, tunnelProvider, policy: policy);
+      return;
+    }
+    for (final variant in _nonFavoriteVariants(track)) {
       _enqueueVariant(
         track,
         tunnelProvider,
@@ -621,6 +631,63 @@ class IoAudioCache extends AudioCache {
         priority: isLowVariant(variant) ? 0 : 1,
       );
     }
+  }
+
+  void _enqueueOrigOnIdle(
+    Track track,
+    Future<TunnelClient?> Function() tunnelProvider, {
+    StreamPolicy? policy,
+  }) {
+    final entryKey = cacheEntryKey(track.id, cacheVariantOrig);
+    if (_entries.containsKey(entryKey) || _scheduled.contains(entryKey)) return;
+    final mode = (policy?.relay ?? false) ? 'relay' : '';
+    _enqueueVariant(
+      track,
+      tunnelProvider,
+      variant: cacheVariantOrig,
+      mode: mode,
+      prefetch: false,
+      priority: 4,
+      idle: true,
+    );
+  }
+
+  @override
+  void syncFavoriteOriginals(
+    Iterable<Track> tracks,
+    Future<TunnelClient?> Function() tunnelProvider, {
+    StreamPolicy? policy,
+  }) {
+    unawaited(() async {
+      await _readyCompleter.future;
+      if (!_supported || _disposed) return;
+      // 已取消收藏的排队空闲任务直接移除（已落盘的存量文件不主动删除）。
+      for (final key in _queueIdle.toList()) {
+        if (!isFavoriteTrack(cacheTrackIdOf(key))) _removeQueuedTask(key);
+      }
+      for (final track in tracks) {
+        if (!isFavoriteTrack(track.id)) continue;
+        _enqueueOrigOnIdle(track, tunnelProvider, policy: policy);
+      }
+    }());
+  }
+
+  @override
+  void clearIdleOriginals() {
+    for (final key in _queueIdle.toList()) {
+      _removeQueuedTask(key);
+    }
+    _idleGeneration++;
+  }
+
+  void _removeQueuedTask(String key) {
+    _queue.remove(key);
+    _providers.remove(key);
+    _queueVariants.remove(key);
+    _queueModes.remove(key);
+    _queuePriorities.remove(key);
+    _queueIdle.remove(key);
+    _scheduled.remove(key);
   }
 
   @override
@@ -635,7 +702,9 @@ class IoAudioCache extends AudioCache {
     final desired = <String>{};
     final plan = <MapEntry<Track, String>>[];
     for (final track in tracks.take(1)) {
-      for (final variant in _variantsToCache(track, policy)) {
+      // 收藏曲目的原码率由空闲队列负责，预取只服务非收藏的 128K 省流。
+      if (isFavoriteTrack(track.id)) continue;
+      for (final variant in _nonFavoriteVariants(track)) {
         final key = cacheEntryKey(track.id, variant);
         if (_entries.containsKey(key)) continue;
         desired.add(key);
@@ -709,11 +778,13 @@ class IoAudioCache extends AudioCache {
     required String mode,
     required bool prefetch,
     required int priority,
+    bool idle = false,
   }) {
     final entryKey = cacheEntryKey(track.id, variant);
     if (_entries.containsKey(entryKey)) return;
     if (_scheduled.contains(entryKey)) return;
     _scheduled.add(entryKey);
+    if (idle) _queueIdle.add(entryKey);
     if (prefetch) {
       _prefetchQueue[entryKey] = track;
       _prefetchProviders[entryKey] = tunnelProvider;
@@ -734,6 +805,7 @@ class IoAudioCache extends AudioCache {
     String? best;
     var bestPriority = 1 << 30;
     for (final key in _queue.keys) {
+      if (_playbackActive && _queueIdle.contains(key)) continue;
       final p = _queuePriorities[key] ?? 1;
       if (p < bestPriority) {
         bestPriority = p;
@@ -763,13 +835,16 @@ class IoAudioCache extends AudioCache {
         final String variant;
         final String mode;
         final int priority;
+        final bool isIdle;
         if (isPrefetch) {
+          isIdle = false;
           track = _prefetchQueue.remove(key)!;
           provider = _prefetchProviders.remove(key);
           variant = _prefetchVariants.remove(key) ?? cacheVariantOrig;
           mode = _prefetchModes.remove(key) ?? '';
           priority = _prefetchPriorities.remove(key) ?? 3;
         } else {
+          isIdle = _queueIdle.remove(key);
           track = _queue.remove(key)!;
           provider = _providers.remove(key);
           variant = _queueVariants.remove(key) ?? cacheVariantOrig;
@@ -777,19 +852,26 @@ class IoAudioCache extends AudioCache {
           priority = _queuePriorities.remove(key) ?? 1;
         }
         final generation = _prefetchGeneration;
+        final idleGeneration = _idleGeneration;
+        var pausedByPlayback = false;
         if (isPrefetch) _activePrefetchKey = key;
         try {
           if (provider != null) {
-            await _downloadVariant(
+            pausedByPlayback = await _downloadVariant(
               track,
               key,
               variant,
               mode,
               provider,
               isPrefetch: isPrefetch,
-              isCancelled: isPrefetch
-                  ? () => generation != _prefetchGeneration
-                  : null,
+              idle: isIdle,
+              isCancelled: isIdle
+                  ? () =>
+                      _idleGeneration != idleGeneration ||
+                      !isFavoriteTrack(track.id)
+                  : isPrefetch
+                      ? () => generation != _prefetchGeneration
+                      : null,
             );
           }
         } catch (e) {
@@ -817,6 +899,22 @@ class IoAudioCache extends AudioCache {
                 prefetch: true,
                 priority: priority,
               );
+            } else if (isIdle &&
+                pausedByPlayback &&
+                provider != null &&
+                _entries[key] == null &&
+                idleGeneration == _idleGeneration &&
+                isFavoriteTrack(track.id)) {
+              // 播放开始而挂起的收藏原文件任务，在暂停/未播放时重新入队。
+              _enqueueVariant(
+                track,
+                provider,
+                variant: variant,
+                mode: mode,
+                prefetch: false,
+                priority: priority,
+                idle: true,
+              );
             }
           }
         }
@@ -833,6 +931,8 @@ class IoAudioCache extends AudioCache {
     _queueVariants.clear();
     _queueModes.clear();
     _queuePriorities.clear();
+    _queueIdle.clear();
+    _idleGeneration++;
     _prefetchQueue.clear();
     _prefetchProviders.clear();
     _prefetchVariants.clear();
@@ -842,35 +942,44 @@ class IoAudioCache extends AudioCache {
     _scheduled.clear();
   }
 
-  Future<void> _downloadVariant(
+  /// 下载并落盘单个变体。
+  ///
+  /// 返回 true 表示这是一条收藏原码率的空闲任务，因开始播放而主动挂起，
+  /// 需要等暂停/未播放时重新入队；其余情况（完成、失败、取消）返回 false。
+  Future<bool> _downloadVariant(
     Track track,
     String entryKey,
     String variant,
     String mode,
     Future<TunnelClient?> Function() tunnelProvider, {
     bool isPrefetch = false,
+    bool idle = false,
     bool Function()? isCancelled,
   }) async {
-    if (!_supported) return;
-    if (_entries.containsKey(entryKey)) return;
+    if (!_supported) return false;
+    if (_entries.containsKey(entryKey)) return false;
     final isLow = variant == cacheVariantLow128;
-    if (!isLow && track.size > _limitBytes) return;
+    if (!isLow && track.size > _limitBytes) return false;
     if (isPrefetch) {
-      if (_usedBytes >= (_limitBytes * _prefetchUsageGuard).round()) return;
+      if (_usedBytes >= (_limitBytes * _prefetchUsageGuard).round()) {
+        return false;
+      }
       final estimate = isLow
           ? (track.duration > 0 ? track.duration * 16000 : 0)
           : track.size;
-      if (estimate > _limitBytes) return;
+      if (estimate > _limitBytes) return false;
     }
-    if (isCancelled?.call() ?? false) return;
+    if (isCancelled?.call() ?? false) return false;
+    if (idle && _playbackActive) return true;
     final filesDir = _filesDir;
-    if (filesDir == null) return;
+    if (filesDir == null) return false;
     final epoch = _epoch;
 
     // 按元数据大小预估并预先腾出空间（low 变体大小未知，转正后再按实际大小清理）
     if (!isLow && track.size > 0) {
       await _makeRoomFor(track.size, protectKey: entryKey);
     }
+    if (idle && _playbackActive) return true;
 
     TunnelClient? tunnel;
     try {
@@ -878,16 +987,17 @@ class IoAudioCache extends AudioCache {
     } catch (_) {
       tunnel = null;
     }
-    if (tunnel == null || tunnel.isClosed) return;
+    if (tunnel == null || tunnel.isClosed) return false;
 
     final safeId = _safeId(track.id);
     final tmp = File('${filesDir.path}/${isLow ? '$safeId.low' : safeId}.part');
     final extraHeaders = <String, String>{
       'x-stream-quality': isLow ? 'low' : 'orig',
       if (mode.isNotEmpty) 'x-stream-mode': mode,
-      if (isLow || isPrefetch) 'priority': 'background',
+      if (isLow || isPrefetch || idle) 'priority': 'background',
       if (isLow) 'flow-window': '65536',
     };
+    var pausedByPlayback = false;
     final outcome = await _downloadToTemp(
       tunnel: tunnel,
       path: '/stream/${Uri.encodeComponent(track.id)}',
@@ -900,12 +1010,14 @@ class IoAudioCache extends AudioCache {
       chunkBytes: isPrefetch ? _prefetchChunkBytes : _downloadChunkBytes,
       isPrefetch: isPrefetch,
       isCancelled: isCancelled,
+      stopWhenPlaybackActive: idle,
+      onPlaybackPause: () => pausedByPlayback = true,
     );
     if (outcome == null ||
         epoch != _epoch ||
         (isCancelled?.call() ?? false)) {
       await _deleteIfExists(tmp);
-      return;
+      return pausedByPlayback;
     }
 
     final ext =
@@ -925,7 +1037,7 @@ class IoAudioCache extends AudioCache {
       if (epoch != _epoch || (isCancelled?.call() ?? false)) {
         // 下载期间发生了 clear()/目录切换/预取取消：不要留下孤儿文件与索引项。
         await _deleteIfExists(dest);
-        return;
+        return false;
       }
 
       final old = _entries.remove(entryKey);
@@ -954,6 +1066,7 @@ class IoAudioCache extends AudioCache {
       await _deleteIfExists(tmp);
       debugPrint('audio cache store failed $entryKey: $e');
     }
+    return false;
   }
 
   /// 将曲目分片下载到临时文件；成功返回写入字节数，失败返回 null。
@@ -972,6 +1085,8 @@ class IoAudioCache extends AudioCache {
     String? disallowVariant,
     int chunkBytes = _downloadChunkBytes,
     bool isPrefetch = false,
+    bool stopWhenPlaybackActive = false,
+    void Function()? onPlaybackPause,
     bool Function()? isCancelled,
   }) async {
     var total = metadataSize > 0 ? metadataSize : 0;
@@ -986,6 +1101,11 @@ class IoAudioCache extends AudioCache {
       sink = tmp.openWrite();
       while (true) {
         if (canceled()) return null;
+        // 空闲任务遇到播放开始：在分片边界挂起，把隧道带宽让给播放。
+        if (stopWhenPlaybackActive && _playbackActive) {
+          onPlaybackPause?.call();
+          return null;
+        }
         final requestEnd = total > 0
             ? (offset + chunkBytes - 1).clamp(offset, total - 1)
             : offset + chunkBytes - 1;

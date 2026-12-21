@@ -146,6 +146,8 @@ class AppController extends ChangeNotifier {
     unawaited(_update!.initialize());
     // 本地音频缓存与歌词二级缓存跨账号共享（设备级），只创建一次
     audioCache ??= createAudioCache();
+    // 缓存根据收藏状态决定下载原码率还是 128K 省流版
+    audioCache?.setFavoriteResolver(isFavorite);
     streamPolicy ??= StreamPolicy();
     playbackHistory ??= PlaybackHistory(prefs: _prefs);
     final savedServer = _prefs?.getString('server_url');
@@ -226,7 +228,7 @@ class AppController extends ChangeNotifier {
       user: user,
       favorites: favorites,
       remote: client,
-      onChanged: _notify,
+      onChanged: _onFavoritesChanged,
       migrateLegacy: (local) => _reconcileLocalFavorites(client, local),
     );
     _favoritesSyncController = favoritesSync;
@@ -282,6 +284,7 @@ class AppController extends ChangeNotifier {
     _bluetoothCoordinator = bluetoothCoordinator;
     unawaited(bluetoothCoordinator.start());
     unawaited(manager.connect());
+    _syncFavoriteOrigDownloads();
     // 流代理就绪后：恢复后台保活；先本地秒级改写已有播放列表端口，
     // 再静默刷新播放列表（流代理端口每次启动可能变化）。
     unawaited(proxyReady.then((_) async {
@@ -770,7 +773,25 @@ class AppController extends ChangeNotifier {
         jsonEncode(favorites.values.map((t) => t.toJson()).toList()),
       );
     } catch (_) {}
+    _syncFavoriteOrigDownloads();
     _notify();
+  }
+
+  /// 收藏变化后：把新增收藏纳入原码率空闲下载，并取消已取消收藏的排队任务。
+  void _onFavoritesChanged() {
+    _syncFavoriteOrigDownloads();
+    _notify();
+  }
+
+  void _syncFavoriteOrigDownloads() {
+    final cache = audioCache;
+    final conn = connection;
+    if (cache == null || conn == null) return;
+    cache.syncFavoriteOriginals(
+      favoriteTracks,
+      conn.ensureTunnel,
+      policy: streamPolicy,
+    );
   }
 
   /// 用服务端当前曲库对账本地收藏（幂等、并发去重），返回收藏是否发生变化。
@@ -825,6 +846,7 @@ class AppController extends ChangeNotifier {
             jsonEncode(favorites.values.map((t) => t.toJson()).toList()),
           );
         } catch (_) {}
+        _syncFavoriteOrigDownloads();
         _notify();
       }
       debugPrint(
@@ -879,6 +901,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _disposeSession() async {
+    audioCache?.clearIdleOriginals();
     _powerampEpoch++;
     _sessionEpoch++;
     _favoritesReconcile = null;

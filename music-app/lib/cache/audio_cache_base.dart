@@ -277,6 +277,18 @@ class CacheStats {
 /// - 超过容量上限时按 [computeEvictionOrder] 的规则自动淘汰旧歌；
 /// - Web 等无本地磁盘的平台为 no-op 实现（supported = false）。
 abstract class AudioCache extends ChangeNotifier {
+  bool Function(String trackId)? _favoriteResolver;
+
+  /// 设置收藏判定回调（由应用状态层绑定），缓存据此决定下载原码率还是
+  /// 128K 省流版。
+  void setFavoriteResolver(bool Function(String trackId)? resolver) {
+    _favoriteResolver = resolver;
+  }
+
+  /// 曲目当前是否已收藏。
+  bool isFavoriteTrack(String trackId) =>
+      _favoriteResolver?.call(trackId) ?? false;
+
   bool get isSupported;
 
   CacheStats get stats;
@@ -295,6 +307,17 @@ abstract class AudioCache extends ChangeNotifier {
     Future<TunnelClient?> Function() tunnelProvider, {
     StreamPolicy? policy,
   }) async {}
+
+  /// 同步收藏曲目的原码率空闲下载：新收藏的曲目入队空闲任务，非收藏的
+  /// 排队任务取消（已落盘的存量文件不主动删除）。
+  void syncFavoriteOriginals(
+    Iterable<Track> tracks,
+    Future<TunnelClient?> Function() tunnelProvider, {
+    StreamPolicy? policy,
+  }) {}
+
+  /// 取消全部排队的收藏原码率空闲下载（如退出登录/切换账号）。
+  void clearIdleOriginals() {}
 
   /// 取消排队中的预取任务，并在分片边界中止正在进行的预取下载。
   void clearPrefetch() {}

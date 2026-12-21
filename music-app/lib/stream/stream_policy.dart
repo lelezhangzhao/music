@@ -131,14 +131,30 @@ class StreamPolicy extends ChangeNotifier {
     return relay && _relayLowBitrate;
   }
 
+  /// 是否应该为该曲目请求/缓存 low 128K 变体（不考虑 Agent 转码能力）。
+  ///
+  /// 规则：收藏曲目保留原码率（仅中继省流/强制省流时才用 low）；
+  /// 非收藏的重曲目一律使用 128K 省流，与直连/中继及中继省流开关无关；
+  /// 本身 ≤192K 的轻曲目直接使用原文件。
+  bool shouldRequestLow(Track track, {bool favorite = true}) {
+    if (!trackNeedsLow(track)) return false;
+    if (!favorite) return true;
+    return shouldPrepareLow(track);
+  }
+
   /// 针对单曲计算的播放质量档位。
   ///
   /// [origCached] 为 true 且未强制省流时，说明原文件已在本地缓存：直接请求
   /// 本地 orig 变体（曲目边界自然升档，无需播放中途切源）。
-  StreamQuality qualityFor(Track track, {bool origCached = false}) {
+  /// [favorite] 为曲目当前是否收藏：非收藏重曲目一律优先 low 128K。
+  StreamQuality qualityFor(
+    Track track, {
+    bool origCached = false,
+    bool favorite = true,
+  }) {
     if (!_forceLow && origCached) return StreamQuality.orig;
     if (!trackNeedsLow(track)) return StreamQuality.orig;
-    if (!shouldPrepareLow(track)) return StreamQuality.auto;
+    if (!shouldRequestLow(track, favorite: favorite)) return StreamQuality.auto;
     if (!_transcodeSupported) return StreamQuality.auto;
     return StreamQuality.low;
   }

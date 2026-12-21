@@ -577,9 +577,12 @@ class PlayerController extends ChangeNotifier
       final origCached =
           cache?.hasVariant(track.id, cacheVariantOrig) ?? false;
       final useOrig = origCached && !(policy?.forceLow ?? false);
+      final favorite = cache?.isFavoriteTrack(track.id) ?? false;
       final lowCached =
           cache?.hasVariant(track.id, cacheVariantLow128) ?? false;
-      if (policy != null && !useOrig && policy.shouldPrepareLow(track)) {
+      if (policy != null &&
+          !useOrig &&
+          policy.shouldRequestLow(track, favorite: favorite)) {
         final transcoder = transcode;
         if (!policy.transcodeSupported && transcoder != null) {
           // 首次中继/强制省流播放：先探测 Agent 是否支持转码。
@@ -617,7 +620,9 @@ class PlayerController extends ChangeNotifier
 
       final url = proxy.streamUrl(
         track.id,
-        quality: policy?.qualityFor(track, origCached: useOrig).wireName,
+        quality: policy
+            ?.qualityFor(track, origCached: useOrig, favorite: favorite)
+            .wireName,
       );
       await _player.stop();
       if (_disposed || seq != _playSequence) return;

@@ -110,6 +110,50 @@ void main() {
       expect(policy.qualityFor(mp3Track, origCached: false), StreamQuality.orig);
     });
 
+    test('非收藏重曲目一律请求 low，与链路模式和中继省流开关无关', () {
+      final policy = StreamPolicy(
+        route: StreamRoute.direct,
+        transcodeSupported: true,
+      );
+      // 收藏重曲目在直连下保留原码率
+      expect(policy.shouldPrepareLow(flacTrack), isFalse);
+      expect(policy.shouldRequestLow(flacTrack), isFalse);
+      expect(policy.qualityFor(flacTrack), StreamQuality.auto);
+      // 非收藏重曲目在直连下也请求 128K
+      expect(policy.shouldRequestLow(flacTrack, favorite: false), isTrue);
+      expect(
+        policy.qualityFor(flacTrack, favorite: false),
+        StreamQuality.low,
+      );
+      // 轻曲目无论是否收藏都走原文件
+      expect(policy.shouldRequestLow(mp3Track, favorite: false), isFalse);
+      expect(policy.qualityFor(mp3Track, favorite: false), StreamQuality.orig);
+
+      // 中继且关闭中继省流：收藏跟随 auto，非收藏仍强制 low
+      policy.syncRoute(StreamRoute.relay);
+      policy.relayLowBitrate = false;
+      expect(policy.shouldRequestLow(flacTrack), isFalse);
+      expect(policy.qualityFor(flacTrack), StreamQuality.auto);
+      expect(policy.qualityFor(flacTrack, favorite: false), StreamQuality.low);
+
+      // Agent 未确认转码能力时回退 auto，避免请求不存在的变体
+      policy.transcodeSupported = false;
+      expect(policy.qualityFor(flacTrack, favorite: false), StreamQuality.auto);
+      expect(policy.shouldRequestLow(flacTrack, favorite: false), isTrue);
+
+      // 非收藏已有本地 orig 存量时直接命中本地原文件，forceLow 除外
+      policy.transcodeSupported = true;
+      expect(
+        policy.qualityFor(flacTrack, origCached: true, favorite: false),
+        StreamQuality.orig,
+      );
+      policy.forceLow = true;
+      expect(
+        policy.qualityFor(flacTrack, origCached: true, favorite: false),
+        StreamQuality.low,
+      );
+    });
+
     test('变更通知去重与 reset/markTranscodeUnsupported 行为', () {
       final policy = StreamPolicy();
       var notified = 0;
