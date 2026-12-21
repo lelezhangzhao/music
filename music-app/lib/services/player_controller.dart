@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../cache/audio_cache.dart';
 import '../models/models.dart';
+import '../stream/stream_policy.dart';
 import '../stream/stream_proxy.dart';
 import 'audio_focus.dart';
 import 'bluetooth_autoplay.dart';
@@ -17,6 +18,7 @@ import 'playback_history.dart';
 import 'playback_snapshot.dart';
 import 'playback_volume.dart';
 import 'shuffle_queue.dart';
+import 'transcode_client.dart';
 
 /// 播放队列与播放器状态管理。播放器访问的是流代理地址：
 /// 原生端为 `http://127.0.0.1:{port}/stream/{id}`，Web 端为 `/stream/{id}`。
@@ -28,6 +30,8 @@ class PlayerController extends ChangeNotifier
     required this.proxyReady,
     this.cache,
     this.history,
+    this.policy,
+    this.transcode,
     SharedPreferences? prefs,
     String? snapshotKey,
     PlaybackMode initialMode = PlaybackMode.sequential,
@@ -138,6 +142,8 @@ class PlayerController extends ChangeNotifier
   final ConnectionManager connection;
   final StreamProxy proxy;
   final Future<void> proxyReady;
+  final StreamPolicy? policy;
+  final TranscodeClient? transcode;
   final AudioCache? cache;
   final PlaybackHistory? history;
   final SharedPreferences? _prefs;
@@ -547,12 +553,47 @@ class PlayerController extends ChangeNotifier
         throw Exception(connection.error ?? '本地代理未连接');
       }
 
+      final policy = this.policy;
+      if (policy != null) {
+        final wantsLow = policy.shouldPrepareLow(track);
+        final transcoder = transcode;
+        if (wantsLow && !policy.transcodeSupported && transcoder != null) {
+          // 首次中继/强制省流播放：先探测 Agent 是否支持转码。
+          try {
+            final status = await transcoder
+                .refreshStatus()
+                .timeout(const Duration(seconds: 3));
+            if (status != null) policy.transcodeSupported = status.available;
+          } catch (_) {}
+          if (_disposed || seq != _playSequence) return;
+        }
+        if (wantsLow && policy.transcodeSupported && transcoder != null) {
+          // 起播前等待 low 变体就绪（Agent 端超时后回退原文件）。
+          try {
+            final result = await transcoder
+                .prepare(
+                  track,
+                  wait: true,
+                  timeout: const Duration(seconds: 8),
+                )
+                .timeout(const Duration(seconds: 9));
+            if (result.state == TranscodePrepareResult.stateUnsupported) {
+              policy.markTranscodeUnsupported();
+            }
+          } catch (_) {}
+          if (_disposed || seq != _playSequence) return;
+        }
+      }
+
       await _ensureAudioContext();
       if (_disposed || seq != _playSequence) return;
       await _focus.setActive(true);
       if (_disposed || seq != _playSequence) return;
 
-      final url = proxy.streamUrl(track.id);
+      final url = proxy.streamUrl(
+        track.id,
+        quality: policy?.qualityFor(track).wireName,
+      );
       await _player.stop();
       if (_disposed || seq != _playSequence) return;
       await _player
@@ -571,7 +612,7 @@ class PlayerController extends ChangeNotifier
       notifyListeners();
       unawaited(_fader.fadeIn(target: volume));
       // 记录播放次数/时间，并在后台把这首歌缓存到本机（下次直接本地播放）
-      cache?.recordPlayback(track, connection.ensureTunnel);
+      cache?.recordPlayback(track, connection.ensureTunnel, policy: policy);
       history?.record(track);
     } catch (e) {
       if (_disposed || seq != _playSequence) return;

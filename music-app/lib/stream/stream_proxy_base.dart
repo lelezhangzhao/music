@@ -7,8 +7,12 @@ import '../services/tunnel_client.dart';
 abstract class StreamProxy {
   Future<void> start(Future<TunnelClient?> Function() tunnelProvider);
 
-  /// 返回播放器可直接访问的曲目 URL。
-  String streamUrl(String trackId);
+  /// 返回播放器可直接访问的曲目 URL；[quality] 为 `low` / `orig` 时
+  /// 请求对应质量档位，其余（`auto`/null）由代理按当前链路策略决定。
+  String streamUrl(String trackId, {String? quality});
+
+  /// 省流 low 变体的播放 URL（未支持时由代理回退原文件）。
+  String lowStreamUrl(String trackId) => streamUrl(trackId, quality: 'low');
 
   /// 本地流代理的基地址（如 http://127.0.0.1:端口）；未就绪或 Web 端返回空字符串。
   String get baseUrl;

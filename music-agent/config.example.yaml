@@ -8,3 +8,14 @@ local_listen: "127.0.0.1:8088"             # 本地回环 HTTP 服务（仅本�
 db_path: "./data/library.db"
 heartbeat_sec: 30
 probe_interval_sec: 300
+
+# 按需低码率转码（中继省流）
+transcode_enabled: true
+transcode_dir: ""                          # 默认 <db_path 所在目录>/transcode，禁止放入 library_dir
+transcode_max_bytes: 21474836480
+transcode_format: mp3
+transcode_bitrate: 128000
+transcode_concurrency: 2
+transcode_timeout_sec: 90
+transcode_threshold_bps: 192000
+ffmpeg_path: ""                            # 空则从 PATH 查找 ffmpeg

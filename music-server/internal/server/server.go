@@ -600,6 +600,7 @@ func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request, agent
 type heartbeatReq struct {
 	LibraryVersion   int64                  `json:"library_version"`
 	PublicCandidates []signal.PeerCandidate `json:"public_candidates"`
+	NatType          string                 `json:"nat_type"`
 }
 
 func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request, agentID string) {
@@ -608,7 +609,7 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request, ag
 		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	s.hub.UpdateAgent(agentID, req.LibraryVersion, req.PublicCandidates)
+	s.hub.UpdateAgent(agentID, req.LibraryVersion, req.PublicCandidates, req.NatType)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "server_time": time.Now().Unix()})
 }
 

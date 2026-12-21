@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../cache/audio_cache.dart';
 import '../lyrics/lyrics_repository.dart';
 import '../models/models.dart';
+import '../stream/stream_policy.dart';
 import '../stream/stream_proxy.dart';
 import 'api_client.dart';
 import 'app_update_controller.dart';
@@ -22,6 +23,7 @@ import 'playback_history.dart';
 import 'poweramp_playlist.dart';
 import 'poweramp_playlist_writer.dart';
 import 'stream_keepalive.dart';
+import 'transcode_client.dart';
 
 /// 应用级状态：登录会话、连接管理器、流代理、播放器与收藏（本地缓存 + 服务端同步）。
 class AppController extends ChangeNotifier {
@@ -43,6 +45,8 @@ class AppController extends ChangeNotifier {
   LyricsController? lyrics;
   LyricsRepository? lyricsRepository;
   AudioCache? audioCache;
+  StreamPolicy? streamPolicy;
+  TranscodeClient? transcode;
   AppUpdateController? _update;
   FavoritesSyncController? _favoritesSyncController;
   int sessionKey = 0;
@@ -124,6 +128,7 @@ class AppController extends ChangeNotifier {
     unawaited(_update!.initialize());
     // 本地音频缓存与歌词二级缓存跨账号共享（设备级），只创建一次
     audioCache ??= createAudioCache();
+    streamPolicy ??= StreamPolicy();
     playbackHistory ??= PlaybackHistory(prefs: _prefs);
     final savedServer = _prefs?.getString('server_url');
     final savedToken = _prefs?.getString('token');
@@ -209,8 +214,15 @@ class AppController extends ChangeNotifier {
     _favoritesSyncController = favoritesSync;
     await favoritesSync.start();
 
-    final manager = ConnectionManager(api: client);
-    final streamProxy = createStreamProxy(cache: audioCache);
+    final policy = streamPolicy ??= StreamPolicy();
+    policy.reset();
+    final manager = ConnectionManager(api: client, policy: policy);
+    final transcoder = TranscodeClient(manager.ensureTunnel);
+    final streamProxy = createStreamProxy(
+      cache: audioCache,
+      policy: policy,
+      transcode: transcoder,
+    );
     streamProxy.setUpstreamNotFoundListener(_onStreamTrackNotFound);
     final proxyReady = streamProxy.start(manager.ensureTunnel);
     _proxyReady = proxyReady;
@@ -225,6 +237,8 @@ class AppController extends ChangeNotifier {
       prefs: _prefs,
       snapshotKey: 'playback::${client.baseUrl}::$user',
       initialMode: initialMode,
+      policy: policy,
+      transcode: transcoder,
     );
     final lyricsRepo = LyricsRepository(
       transport: TunnelLyricsTransport(manager.ensureTunnel),
@@ -239,6 +253,7 @@ class AppController extends ChangeNotifier {
     proxy = streamProxy;
     player = playerController;
     lyrics = lyricsController;
+    transcode = transcoder;
     mediaSession?.attach(playerController);
     final routeMonitor = createAudioRouteMonitor();
     final bluetoothCoordinator = BluetoothPlaybackCoordinator(
@@ -880,9 +895,12 @@ class AppController extends ChangeNotifier {
     player = null;
     oldPlayer?.dispose();
 
+    transcode = null;
+
     final oldConnection = connection;
     connection = null;
     oldConnection?.dispose();
+    streamPolicy?.reset();
 
     final oldProxy = proxy;
     proxy = null;

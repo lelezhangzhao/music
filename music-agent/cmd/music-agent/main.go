@@ -19,6 +19,7 @@ import (
 	"music-agent/internal/model"
 	"music-agent/internal/peer"
 	"music-agent/internal/stream"
+	"music-agent/internal/transcode"
 )
 
 func main() {
@@ -142,10 +143,24 @@ func main() {
 		}
 	}()
 
-	streamHandler := stream.New(lib)
+	tc := transcode.New(lib, transcode.Config{
+		Enabled:      cfg.TranscodeIsEnabled(),
+		LibraryDir:   cfg.LibraryDir,
+		DBPath:       cfg.DBPath,
+		Dir:          cfg.TranscodeDir,
+		MaxBytes:     cfg.TranscodeMaxBytes,
+		Format:       cfg.TranscodeFormat,
+		Bitrate:      cfg.TranscodeBitrate,
+		Concurrency:  cfg.TranscodeConcurrency,
+		TimeoutSec:   cfg.TranscodeTimeoutSec,
+		ThresholdBps: cfg.TranscodeThresholdBps,
+		FFmpegPath:   cfg.FFmpegPath,
+	})
+	streamHandler := stream.New(lib, tc)
 	mux := http.NewServeMux()
 	mux.Handle("/stream/", streamHandler)
 	mux.Handle("/lyrics/", lyrics.NewHandler(lyricsService))
+	mux.Handle("/transcode/", transcode.NewHandler(tc))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))

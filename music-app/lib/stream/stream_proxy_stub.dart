@@ -1,8 +1,15 @@
 import '../cache/audio_cache.dart';
+import '../services/transcode_client.dart';
 import '../services/tunnel_client.dart';
+import 'stream_policy.dart';
 import 'stream_proxy_base.dart';
 
-StreamProxy createStreamProxy({AudioCache? cache}) => _UnsupportedStreamProxy();
+StreamProxy createStreamProxy({
+  AudioCache? cache,
+  StreamPolicy? policy,
+  TranscodeClient? transcode,
+}) =>
+    _UnsupportedStreamProxy();
 
 class _UnsupportedStreamProxy implements StreamProxy {
   @override
@@ -11,7 +18,11 @@ class _UnsupportedStreamProxy implements StreamProxy {
   }
 
   @override
-  String streamUrl(String trackId) => '/stream/$trackId';
+  String streamUrl(String trackId, {String? quality}) =>
+      '/stream/$trackId${quality == 'low' ? '.low' : ''}';
+
+  @override
+  String lowStreamUrl(String trackId) => streamUrl(trackId, quality: 'low');
 
   @override
   String get baseUrl => '';

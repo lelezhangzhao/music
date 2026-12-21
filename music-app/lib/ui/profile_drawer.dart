@@ -5,11 +5,20 @@ import 'package:material_ui/material_ui.dart';
 import '../services/app_controller.dart';
 import '../services/connection_manager.dart';
 import '../services/p2p_connection.dart';
+import '../services/p2p_diagnostics.dart';
 import 'cache_sheet.dart';
 import 'theme.dart';
 
 /// 左侧「我的」侧边栏里可触发的动作，由首页统一分发。
-enum ProfileAction { dailyRecommend, history, favorites, cache, update, logout }
+enum ProfileAction {
+  dailyRecommend,
+  history,
+  favorites,
+  cache,
+  diagnostics,
+  update,
+  logout,
+}
 
 class ProfileDrawer extends StatelessWidget {
   const ProfileDrawer({
@@ -230,6 +239,16 @@ class _ProfileDrawerBody extends StatelessWidget {
                             : '当前平台不支持本地缓存',
                         onTap: () => onAction(ProfileAction.cache),
                       ),
+                      _rowDivider(),
+                      _ActionRow(
+                        icon: Icons.monitor_heart_rounded,
+                        iconColor: connection?.isConnected == true
+                            ? AppColors.success
+                            : AppColors.warning,
+                        title: '连接诊断',
+                        subtitle: _connectionSummary(connection),
+                        onTap: () => onAction(ProfileAction.diagnostics),
+                      ),
                       if (update?.supported == true) ...[
                         _rowDivider(),
                         _ActionRow(
@@ -302,6 +321,33 @@ class _ProfileDrawerBody extends StatelessWidget {
         thickness: 1,
         color: AppColors.border,
       );
+
+  String _connectionSummary(ConnectionManager? connection) {
+    if (connection == null) return '未登录';
+    if (connection.isConnected) {
+      final modeText = connection.mode == LinkMode.relay
+          ? '中继'
+          : connection.mode == LinkMode.direct
+              ? 'P2P 直连'
+              : '已连接';
+      final nat = connection.natReport;
+      if (nat != null && nat.kind != NatKind.unknown) {
+        return '$modeText · NAT ${nat.shortLabel}';
+      }
+      return '$modeText · 点击查看诊断';
+    }
+    switch (connection.status) {
+      case LinkStatus.connecting:
+        return '连接中…';
+      case LinkStatus.reconnecting:
+        return '重连中…';
+      case LinkStatus.failed:
+        return '未连接 · 点击查看原因';
+      case LinkStatus.idle:
+      case LinkStatus.connected:
+        return '未连接';
+    }
+  }
 
   String _serverHost(String raw) {
     final trimmed = raw.trim();

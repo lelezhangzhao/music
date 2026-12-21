@@ -1,5 +1,6 @@
 import '../models/models.dart';
 import '../services/tunnel_client.dart';
+import '../stream/stream_policy.dart';
 import 'audio_cache_base.dart';
 
 /// 无本地磁盘平台（Web）的空实现。
@@ -20,8 +21,9 @@ class StubAudioCache extends AudioCache {
   @override
   void recordPlayback(
     Track track,
-    Future<TunnelClient?> Function() tunnelProvider,
-  ) {}
+    Future<TunnelClient?> Function() tunnelProvider, {
+    StreamPolicy? policy,
+  }) {}
 
   @override
   void setNowPlaying(String? trackId) {}

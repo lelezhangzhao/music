@@ -5,6 +5,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../models/models.dart';
+import 'p2p_diagnostics.dart';
 
 class P2pException implements Exception {
   P2pException(this.message);
@@ -45,10 +46,14 @@ class P2pConnection {
   Future<void> establish({
     required ConnectSession session,
     required String wsUrl,
+    String iceMode = '',
+    Duration timeout = const Duration(seconds: 25),
+    List<IceServerConfig>? iceServersOverride,
   }) async {
     _readyCompleter = Completer<void>();
 
-    final iceServers = session.iceServers
+    final sourceServers = iceServersOverride ?? session.iceServers;
+    final iceServers = sourceServers
         .map((s) => s.toRtcConfig())
         .where((m) => (m['urls'] as List?)?.isNotEmpty ?? false)
         .toList();
@@ -129,10 +134,11 @@ class P2pConnection {
       _sendSignal({
         'type': 'offer',
         'sdp': {'type': 'offer', 'sdp': offer.sdp},
+        if (iceMode.isNotEmpty) 'ice_mode': iceMode,
       });
 
       await _readyCompleter!.future.timeout(
-        const Duration(seconds: 25),
+        timeout,
         onTimeout: () => throw P2pException('连接超时（ICE 打洞未成功）'),
       );
     } catch (e) {
@@ -305,49 +311,14 @@ class P2pConnection {
     }
   }
 
-  /// 通过 getStats 判断当前选中的候选对是否走了 TURN 中继。
+  /// 读取当前选中候选对的选路与流量诊断信息。
+  Future<LinkInfo?> inspectLink() => inspectPeerConnectionLink(_pc);
+
+  /// 通过 getStats 判断当前选中的候选对是否走了中继。
   Future<LinkMode> detectLinkMode() async {
-    final pc = _pc;
-    if (pc == null) return LinkMode.unknown;
-    try {
-      final stats = await pc.getStats();
-      String? localId;
-      String? remoteId;
-      for (final report in stats) {
-        if (report.type != 'candidate-pair') continue;
-        final values = report.values;
-        final state = values['state']?.toString();
-        final nominated = values['nominated'] == true;
-        if (state == 'succeeded' || nominated) {
-          localId = values['localCandidateId']?.toString();
-          remoteId = values['remoteCandidateId']?.toString();
-          if (state == 'succeeded' && nominated) break;
-        }
-      }
-      if (localId == null && remoteId == null) return LinkMode.unknown;
-      String? localType;
-      String? remoteType;
-      for (final report in stats) {
-        if (report.type != 'local-candidate' &&
-            report.type != 'remote-candidate' &&
-            report.type != 'candidate') {
-          continue;
-        }
-        if (report.id == localId) {
-          localType = report.values['candidateType']?.toString();
-        }
-        if (report.id == remoteId) {
-          remoteType = report.values['candidateType']?.toString();
-        }
-      }
-      if (localType == null && remoteType == null) return LinkMode.unknown;
-      if (localType == 'relay' || remoteType == 'relay') {
-        return LinkMode.relay;
-      }
-      return LinkMode.direct;
-    } catch (_) {
-      return LinkMode.unknown;
-    }
+    final info = await inspectLink();
+    if (info == null || !info.hasPair) return LinkMode.unknown;
+    return info.isRelay ? LinkMode.relay : LinkMode.direct;
   }
 
   Future<void> close() async {

@@ -104,15 +104,17 @@ func (c *Client) FetchConfig(ctx context.Context) (*model.AgentConfigResponse, e
 type heartbeatBody struct {
 	LibraryVersion   int64                 `json:"library_version"`
 	PublicCandidates []model.PeerCandidate `json:"public_candidates"`
+	NatType          string                `json:"nat_type,omitempty"`
 }
 
-func (c *Client) Heartbeat(ctx context.Context, version int64, candidates []model.PeerCandidate) error {
+func (c *Client) Heartbeat(ctx context.Context, version int64, candidates []model.PeerCandidate, natType string) error {
 	if candidates == nil {
 		candidates = []model.PeerCandidate{}
 	}
 	return c.do(ctx, http.MethodPost, "/api/v1/agent/heartbeat", heartbeatBody{
 		LibraryVersion:   version,
 		PublicCandidates: candidates,
+		NatType:          natType,
 	}, nil)
 }
 

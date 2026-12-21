@@ -202,6 +202,7 @@ class AgentStatus {
     this.lastSeen = 0,
     this.libraryVersion = 0,
     this.publicCandidates = const [],
+    this.natType = '',
   });
 
   final String agentId;
@@ -209,6 +210,9 @@ class AgentStatus {
   final int lastSeen;
   final int libraryVersion;
   final List<PeerCandidate> publicCandidates;
+
+  /// Agent 心跳上报的 NAT 类型：cone / symmetric / blocked，旧版为空。
+  final String natType;
 
   factory AgentStatus.fromJson(Map<String, dynamic> json) => AgentStatus(
         agentId: (json['agent_id'] ?? '').toString(),
@@ -220,6 +224,7 @@ class AgentStatus {
                 .map((e) => PeerCandidate.fromJson(e.cast<String, dynamic>()))
                 .toList() ??
             const [],
+        natType: (json['nat_type'] ?? '').toString(),
       );
 }
 

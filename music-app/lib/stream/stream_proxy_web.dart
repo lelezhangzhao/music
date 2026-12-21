@@ -7,10 +7,17 @@ import 'dart:typed_data';
 import 'package:web/web.dart' as web;
 
 import '../cache/audio_cache.dart';
+import '../services/transcode_client.dart';
 import '../services/tunnel_client.dart';
+import 'stream_policy.dart';
 import 'stream_proxy_base.dart';
 
-StreamProxy createStreamProxy({AudioCache? cache}) => WebStreamProxy();
+StreamProxy createStreamProxy({
+  AudioCache? cache,
+  StreamPolicy? policy,
+  TranscodeClient? transcode,
+}) =>
+    WebStreamProxy();
 
 @JS('__musicStreamHead')
 external void _jsStreamHead(JSString reqId, JSNumber status, JSString headersJson);
@@ -78,7 +85,14 @@ class WebStreamProxy implements StreamProxy {
   }
 
   @override
-  String streamUrl(String trackId) => '/stream/${Uri.encodeComponent(trackId)}';
+  String streamUrl(String trackId, {String? quality}) {
+    // Service Worker 按 pathname 解析 /stream/{id}，不能用 query 携带质量参数；
+    // Web 端不走中继省流转码，统一返回原路径。
+    return '/stream/${Uri.encodeComponent(trackId)}';
+  }
+
+  @override
+  String lowStreamUrl(String trackId) => streamUrl(trackId, quality: 'low');
 
   @override
   String get baseUrl => '';

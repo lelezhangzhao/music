@@ -15,6 +15,7 @@ import '../services/player_controller.dart';
 import '../services/shuffle_queue.dart';
 import 'cache_sheet.dart';
 import 'daily_recommend_page.dart';
+import 'diagnostics_sheet.dart';
 import 'filter_sheet.dart';
 import 'history_page.dart';
 import 'player_bar.dart';
@@ -667,6 +668,9 @@ class _HomePageState extends State<HomePage>
       case ProfileAction.cache:
         unawaited(_openCacheSheet());
         break;
+      case ProfileAction.diagnostics:
+        unawaited(_openDiagnosticsSheet());
+        break;
       case ProfileAction.update:
         unawaited(_openUpdateSheet());
         break;
@@ -705,6 +709,18 @@ class _HomePageState extends State<HomePage>
     final update = widget.controller.update;
     if (update == null) return;
     await showUpdateSheet(context, controller: update);
+  }
+
+  Future<void> _openDiagnosticsSheet() async {
+    final controller = widget.controller;
+    final connection = controller.connection;
+    if (connection == null) return;
+    await showDiagnosticsSheet(
+      context,
+      connection: connection,
+      policy: controller.streamPolicy,
+      transcode: controller.transcode,
+    );
   }
 
   Future<void> _confirmLogout() async {
@@ -848,7 +864,10 @@ class _HomePageState extends State<HomePage>
               ],
             ),
           ),
-          _ConnectionPill(connection: connection),
+          _ConnectionPill(
+            connection: connection,
+            onTap: () => unawaited(_openDiagnosticsSheet()),
+          ),
           IconButton(
             tooltip: '刷新曲库 / 重连',
             onPressed: _refresh,
@@ -1449,9 +1468,10 @@ class _HomePageState extends State<HomePage>
 }
 
 class _ConnectionPill extends StatelessWidget {
-  const _ConnectionPill({required this.connection});
+  const _ConnectionPill({required this.connection, this.onTap});
 
   final ConnectionManager connection;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -1496,14 +1516,14 @@ class _ConnectionPill extends StatelessWidget {
       message: () {
         final err = connection.error;
         final base = connection.isConnected
-            ? '与本地 music-agent 的 WebRTC DataChannel 已建立'
+            ? '与本地 music-agent 的 WebRTC DataChannel 已建立\n点击查看连接诊断'
             : '点击立即重试连接';
         return err == null ? base : '$base\n$err';
       }(),
       child: InkWell(
         borderRadius: BorderRadius.circular(999),
         onTap: connection.isConnected
-            ? null
+            ? onTap
             : () {
                 connection.reconnectNow();
               },

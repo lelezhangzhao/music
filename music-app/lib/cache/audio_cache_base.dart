@@ -2,9 +2,33 @@ import 'package:flutter/foundation.dart';
 
 import '../models/models.dart';
 import '../services/tunnel_client.dart';
+import '../stream/stream_policy.dart';
 
 /// 默认本地缓存上限：50 GB。
 const int defaultCacheLimitBytes = 50 * 1024 * 1024 * 1024;
+
+/// 缓存变体标识：原文件与 128K 转码省流版。
+const String cacheVariantOrig = 'orig';
+const String cacheVariantLow128 = 'low128';
+
+/// 变体在缓存索引中的 key：原文件沿用 trackId，其它变体为 `<trackId>@<variant>`。
+String cacheEntryKey(String trackId, String variant) {
+  if (variant == cacheVariantOrig || variant.isEmpty) return trackId;
+  return '$trackId@$variant';
+}
+
+/// 从缓存索引 key 还原曲目 ID。
+String cacheTrackIdOf(String entryKey) {
+  final at = entryKey.lastIndexOf('@');
+  if (at <= 0) return entryKey;
+  return entryKey.substring(0, at);
+}
+
+String _normalizeVariant(String raw) {
+  final value = raw.trim();
+  if (value.isEmpty) return cacheVariantOrig;
+  return value;
+}
 
 /// 单条缓存记录的元数据（序列化到 audio_cache/index.json）。
 class CacheEntryInfo {
@@ -15,6 +39,7 @@ class CacheEntryInfo {
     required this.createdAt,
     this.title = '',
     this.artist = '',
+    this.variant = cacheVariantOrig,
   });
 
   final String file;
@@ -23,6 +48,7 @@ class CacheEntryInfo {
   final int createdAt;
   final String title;
   final String artist;
+  final String variant;
 
   factory CacheEntryInfo.fromJson(Map<String, dynamic> json) => CacheEntryInfo(
         file: (json['file'] ?? '').toString(),
@@ -31,6 +57,7 @@ class CacheEntryInfo {
         createdAt: (json['created_at'] as num?)?.toInt() ?? 0,
         title: (json['title'] ?? '').toString(),
         artist: (json['artist'] ?? '').toString(),
+        variant: _normalizeVariant((json['variant'] ?? '').toString()),
       );
 
   Map<String, dynamic> toJson() => {
@@ -40,6 +67,7 @@ class CacheEntryInfo {
         'created_at': createdAt,
         'title': title,
         'artist': artist,
+        'variant': variant,
       };
 }
 
@@ -64,7 +92,8 @@ class TrackPlayStat {
 /// 计算超出上限时的默认淘汰顺序：
 /// 1. 播放次数少的先删；
 /// 2. 播放次数相同时，最久未播放（时间最老）的先删；
-/// 3. 仍相同则最早缓存进本地的先删。
+/// 3. 同一曲目的不同变体：优先淘汰原文件（体积大），保留省流变体；
+/// 4. 仍相同则最早缓存进本地的先删。
 List<String> computeEvictionOrder(
   Map<String, CacheEntryInfo> entries,
   Map<String, TrackPlayStat> stats, {
@@ -72,14 +101,19 @@ List<String> computeEvictionOrder(
 }) {
   final ids = entries.keys.where((id) => !protect.contains(id)).toList();
   ids.sort((a, b) {
-    final sa = stats[a];
-    final sb = stats[b];
+    final sa = stats[cacheTrackIdOf(a)];
+    final sb = stats[cacheTrackIdOf(b)];
     final pa = sa?.playCount ?? 0;
     final pb = sb?.playCount ?? 0;
     if (pa != pb) return pa.compareTo(pb);
     final la = sa?.lastPlayedAt ?? 0;
     final lb = sb?.lastPlayedAt ?? 0;
     if (la != lb) return la.compareTo(lb);
+    if (cacheTrackIdOf(a) == cacheTrackIdOf(b)) {
+      final aOrig = entries[a]!.variant == cacheVariantOrig;
+      final bOrig = entries[b]!.variant == cacheVariantOrig;
+      if (aOrig != bOrig) return aOrig ? -1 : 1;
+    }
     final ca = entries[a]!.createdAt;
     final cb = entries[b]!.createdAt;
     if (ca != cb) return ca.compareTo(cb);
@@ -128,8 +162,19 @@ abstract class AudioCache extends ChangeNotifier {
   /// 记录一次播放（次数 +1、更新最近播放时间）并触发后台缓存。
   void recordPlayback(
     Track track,
-    Future<TunnelClient?> Function() tunnelProvider,
-  );
+    Future<TunnelClient?> Function() tunnelProvider, {
+    StreamPolicy? policy,
+  });
+
+  /// 是否已缓存该曲目的指定变体。
+  bool hasVariant(String trackId, String variant) => false;
+
+  /// 列出某曲目已缓存的变体。
+  List<String> availableVariants(String trackId) => const <String>[];
+
+  /// 返回已缓存文件的本地路径；未缓存返回 null。
+  String? cachedPath(String trackId, {String variant = cacheVariantOrig}) =>
+      null;
 
   /// 设置当前正在播放的曲目，淘汰时保护不被删除。
   void setNowPlaying(String? trackId);

@@ -46,6 +46,7 @@ type Manager struct {
 	mu            sync.Mutex
 	iceConfig     []model.ICEServer
 	candidates    []model.PeerCandidate
+	natType       string
 	sessions      map[string]*peerSession
 	pending       map[string][]pendingCandidate
 	pendingWarnAt time.Time
@@ -190,11 +191,23 @@ func (m *Manager) getCandidates() []model.PeerCandidate {
 	return append([]model.PeerCandidate(nil), m.candidates...)
 }
 
+func (m *Manager) setNatType(natType string) {
+	m.mu.Lock()
+	m.natType = natType
+	m.mu.Unlock()
+}
+
+func (m *Manager) getNatType() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.natType
+}
+
 func (m *Manager) heartbeatLoop(ctx context.Context, done <-chan struct{}, interval time.Duration) {
 	send := func() {
 		hctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		if err := m.client.Heartbeat(hctx, m.versionFn(), m.getCandidates()); err != nil {
+		if err := m.client.Heartbeat(hctx, m.versionFn(), m.getCandidates(), m.getNatType()); err != nil {
 			log.Printf("peer: heartbeat failed: %v", err)
 		}
 	}
@@ -215,18 +228,30 @@ func (m *Manager) heartbeatLoop(ctx context.Context, done <-chan struct{}, inter
 
 func (m *Manager) probeLoop(ctx context.Context, done <-chan struct{}, interval time.Duration) {
 	run := func() {
-		// Refresh config to obtain fresh TURN credentials before probing.
+		// Refresh config to obtain fresh ICE servers before probing.
 		if cfgResp, err := m.client.FetchConfig(ctx); err == nil {
 			m.setICEConfig(cfgResp.ICEServers)
 		}
+		ice := m.getICEConfig()
+		// STUN-only: never consume TURN relay ports just to discover candidates.
+		direct := directICEServers(ice)
 		pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		cands := Probe(pctx, m.getICEConfig())
+		cands := Probe(pctx, direct)
 		cancel()
 		m.setCandidates(cands)
-		log.Printf("peer: discovered %d public candidates", len(cands))
+		log.Printf("peer: discovered %d public candidates (stun-only)", len(cands))
+
+		nctx, ncancel := context.WithTimeout(ctx, 6*time.Second)
+		nat := ProbeNATForICE(nctx, ice, 4*time.Second)
+		ncancel()
+		if nat != "" {
+			m.setNatType(nat)
+			log.Printf("peer: nat_type=%s", nat)
+		}
+
 		hctx, hcancel := context.WithTimeout(ctx, 10*time.Second)
 		defer hcancel()
-		if err := m.client.Heartbeat(hctx, m.versionFn(), cands); err != nil {
+		if err := m.client.Heartbeat(hctx, m.versionFn(), cands, m.getNatType()); err != nil {
 			log.Printf("peer: heartbeat after probe failed: %v", err)
 		}
 	}
@@ -274,6 +299,7 @@ type signalMsg struct {
 	SDP       *sdpPayload              `json:"sdp"`
 	Candidate *webrtc.ICECandidateInit `json:"candidate"`
 	Reason    string                   `json:"reason"`
+	ICEMode   string                   `json:"ice_mode"`
 }
 
 func (m *Manager) handleSignal(ws *websocket.Conn, raw []byte) {
@@ -287,7 +313,7 @@ func (m *Manager) handleSignal(ws *websocket.Conn, raw []byte) {
 		if msg.SessionID == "" || msg.SDP == nil || msg.SDP.SDP == "" {
 			return
 		}
-		go m.handleOffer(ws, msg.SessionID, msg.SDP.SDP)
+		go m.handleOffer(ws, msg.SessionID, msg.SDP.SDP, msg.ICEMode)
 	case "candidate":
 		if msg.SessionID == "" || msg.Candidate == nil {
 			return
@@ -302,8 +328,9 @@ func (m *Manager) handleSignal(ws *websocket.Conn, raw []byte) {
 	}
 }
 
-func (m *Manager) handleOffer(ws *websocket.Conn, sessionID, offerSDP string) {
+func (m *Manager) handleOffer(ws *websocket.Conn, sessionID, offerSDP, iceMode string) {
 	ice := m.getICEConfig()
+	log.Printf("peer: session=%s offer received ice_mode=%q candidates=%s", sessionID, iceMode, candidateTypeSummary(offerSDP))
 
 	m.mu.Lock()
 	old := m.sessions[sessionID]
@@ -326,6 +353,7 @@ func (m *Manager) handleOffer(ws *websocket.Conn, sessionID, offerSDP string) {
 		pc:          pc,
 		ctx:         ctx,
 		cancel:      cancel,
+		startedAt:   time.Now(),
 		lowSignal:   make(chan struct{}, 1),
 		closed:      make(chan struct{}),
 		streams:     map[uint32]context.CancelFunc{},
@@ -348,6 +376,8 @@ func (m *Manager) handleOffer(ws *websocket.Conn, sessionID, offerSDP string) {
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		log.Printf("peer: session=%s connection state=%s", sessionID, state.String())
 		switch state {
+		case webrtc.PeerConnectionStateConnected:
+			ps.logConnected()
 		case webrtc.PeerConnectionStateFailed:
 			go m.closeSession(sessionID)
 		}
@@ -512,11 +542,12 @@ func (m *Manager) closeAllSessions() {
 // ---- peer session ----
 
 type peerSession struct {
-	id      string
-	manager *Manager
-	pc      *webrtc.PeerConnection
-	ctx     context.Context
-	cancel  context.CancelFunc
+	id        string
+	manager   *Manager
+	pc        *webrtc.PeerConnection
+	ctx       context.Context
+	cancel    context.CancelFunc
+	startedAt time.Time
 
 	lowSignal chan struct{}
 	closed    chan struct{}
@@ -541,11 +572,34 @@ type pendingRequest struct {
 
 const maxRequestBody = 1024 * 1024
 
+func (ps *peerSession) logConnected() {
+	elapsedMs := time.Since(ps.startedAt).Milliseconds()
+	local, remote := "unknown", "unknown"
+	if sctp := ps.pc.SCTP(); sctp != nil {
+		if dtls := sctp.Transport(); dtls != nil {
+			if ice := dtls.ICETransport(); ice != nil {
+				if pair, err := ice.GetSelectedCandidatePair(); err == nil && pair != nil {
+					local = describeCandidate(pair.Local)
+					remote = describeCandidate(pair.Remote)
+				}
+			}
+		}
+	}
+	log.Printf("peer: session=%s connected in %dms pair=%s <-> %s", ps.id, elapsedMs, local, remote)
+}
+
+func describeCandidate(c *webrtc.ICECandidate) string {
+	if c == nil {
+		return "unknown"
+	}
+	return fmt.Sprintf("%s/%s/%s:%d", c.Typ.String(), c.Protocol.String(), c.Address, c.Port)
+}
+
 func (ps *peerSession) attachDataChannel(dc *webrtc.DataChannel) {
 	ps.dcMu.Lock()
 	ps.dc = dc
 	ps.dcMu.Unlock()
-	dc.SetBufferedAmountLowThreshold(256 * 1024)
+	dc.SetBufferedAmountLowThreshold(32 * 1024)
 	dc.OnBufferedAmountLow(func() {
 		select {
 		case ps.lowSignal <- struct{}{}:
@@ -607,7 +661,7 @@ func (ps *peerSession) sendFrame(payload []byte, isString bool) error {
 			ps.sendMu.Unlock()
 			return errSessionClosed
 		}
-		if dc.BufferedAmount() <= 512*1024 {
+		if dc.BufferedAmount() <= 128*1024 {
 			var err error
 			if isString {
 				err = dc.SendText(string(payload))
@@ -622,7 +676,7 @@ func (ps *peerSession) sendFrame(payload []byte, isString bool) error {
 		case <-ps.lowSignal:
 		case <-ps.closed:
 			return errSessionClosed
-		case <-time.After(20 * time.Millisecond):
+		case <-time.After(10 * time.Millisecond):
 		}
 	}
 }
@@ -743,6 +797,8 @@ func (ps *peerSession) startStream(req tunnel.Message, body []byte, bodyOverflow
 		switch {
 		case strings.HasPrefix(req.Path, "/stream/"):
 			allowed = method == http.MethodGet || method == http.MethodHead
+		case strings.HasPrefix(req.Path, "/transcode/"):
+			allowed = method == http.MethodGet || method == http.MethodPost
 		case strings.HasPrefix(req.Path, "/lyrics/"):
 			allowed = method == http.MethodGet || method == http.MethodHead ||
 				method == http.MethodPut || method == http.MethodPost || method == http.MethodDelete

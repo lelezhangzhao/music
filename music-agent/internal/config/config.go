@@ -2,8 +2,10 @@ package config
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -20,6 +22,25 @@ type Config struct {
 	ProbeIntervalSec int    `yaml:"probe_interval_sec"`
 	// LyricsFetchIntervalMs is the minimum pacing between lrclib.net requests.
 	LyricsFetchIntervalMs int `yaml:"lyrics_fetch_interval_ms"`
+
+	// On-demand low-bitrate transcoding (relay bandwidth saving).
+	TranscodeEnabled      *bool  `yaml:"transcode_enabled"`
+	TranscodeDir          string `yaml:"transcode_dir"`
+	TranscodeMaxBytes     int64  `yaml:"transcode_max_bytes"`
+	TranscodeFormat       string `yaml:"transcode_format"`
+	TranscodeBitrate      int    `yaml:"transcode_bitrate"`
+	TranscodeConcurrency  int    `yaml:"transcode_concurrency"`
+	TranscodeTimeoutSec   int    `yaml:"transcode_timeout_sec"`
+	TranscodeThresholdBps int    `yaml:"transcode_threshold_bps"`
+	FFmpegPath            string `yaml:"ffmpeg_path"`
+}
+
+// TranscodeIsEnabled returns the effective transcode switch (default enabled).
+func (c *Config) TranscodeIsEnabled() bool {
+	if c.TranscodeEnabled == nil {
+		return true
+	}
+	return *c.TranscodeEnabled
 }
 
 func Load(path string) (*Config, error) {
@@ -52,6 +73,24 @@ func Load(path string) (*Config, error) {
 	if cfg.LyricsFetchIntervalMs <= 0 {
 		cfg.LyricsFetchIntervalMs = 500
 	}
+	if cfg.TranscodeMaxBytes <= 0 {
+		cfg.TranscodeMaxBytes = 20 * 1024 * 1024 * 1024
+	}
+	if cfg.TranscodeFormat == "" {
+		cfg.TranscodeFormat = "mp3"
+	}
+	if cfg.TranscodeBitrate <= 0 {
+		cfg.TranscodeBitrate = 128000
+	}
+	if cfg.TranscodeConcurrency <= 0 {
+		cfg.TranscodeConcurrency = 2
+	}
+	if cfg.TranscodeTimeoutSec <= 0 {
+		cfg.TranscodeTimeoutSec = 90
+	}
+	if cfg.TranscodeThresholdBps <= 0 {
+		cfg.TranscodeThresholdBps = 192000
+	}
 	if cfg.AgentID == "" {
 		return nil, fmt.Errorf("config: agent_id is required")
 	}
@@ -70,5 +109,29 @@ func Load(path string) (*Config, error) {
 	if cfg.ExcelPath != "" {
 		cfg.ExcelPath = resolve(cfg.ExcelPath)
 	}
+	defaultTranscodeDir := filepath.Join(filepath.Dir(cfg.DBPath), "transcode")
+	if cfg.TranscodeDir == "" {
+		cfg.TranscodeDir = defaultTranscodeDir
+	} else {
+		cfg.TranscodeDir = resolve(cfg.TranscodeDir)
+	}
+	if isSubdir(cfg.TranscodeDir, cfg.LibraryDir) {
+		log.Printf("config: transcode_dir %q is inside library_dir %q, using default %q",
+			cfg.TranscodeDir, cfg.LibraryDir, defaultTranscodeDir)
+		cfg.TranscodeDir = defaultTranscodeDir
+	}
 	return cfg, nil
+}
+
+func isSubdir(dir, root string) bool {
+	absDir, err1 := filepath.Abs(dir)
+	absRoot, err2 := filepath.Abs(root)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absDir)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
 }

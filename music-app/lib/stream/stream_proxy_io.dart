@@ -4,17 +4,33 @@ import 'dart:typed_data';
 
 import '../cache/audio_cache.dart';
 import '../cache/audio_cache_io.dart';
+import '../services/transcode_client.dart';
 import '../services/tunnel_client.dart';
+import 'stream_policy.dart';
 import 'stream_proxy_base.dart';
 
-StreamProxy createStreamProxy({AudioCache? cache}) =>
-    IoStreamProxy(cache: cache is IoAudioCache ? cache : null);
+StreamProxy createStreamProxy({
+  AudioCache? cache,
+  StreamPolicy? policy,
+  TranscodeClient? transcode,
+}) =>
+    IoStreamProxy(
+      cache: cache is IoAudioCache ? cache : null,
+      policy: policy,
+      transcode: transcode,
+    );
 
 /// 原生端流代理：监听 127.0.0.1（优先固定端口区间，被占用时回退随机端口），
 /// 把 `/stream/{id}` 的 Range 请求经 DataChannel 隧道转发给本地 music-agent，
 /// 并将响应流式写回播放器。已命中本地缓存时直接由本地文件提供，不再走隧道。
 class IoStreamProxy implements StreamProxy {
-  IoStreamProxy({IoAudioCache? cache}) : _cache = cache;
+  IoStreamProxy({
+    IoAudioCache? cache,
+    StreamPolicy? policy,
+    TranscodeClient? transcode,
+  })  : _cache = cache,
+        _policy = policy,
+        _transcode = transcode;
 
   /// 固定端口区间：让导出的 Poweramp 播放列表在 App 重启后地址仍然有效，
   /// 无需等待重新导出即可继续播放。全部被占用时回退为系统分配随机端口。
@@ -34,6 +50,8 @@ class IoStreamProxy implements StreamProxy {
   static const Duration _upstreamRequestTimeout = Duration(seconds: 20);
 
   final IoAudioCache? _cache;
+  final StreamPolicy? _policy;
+  final TranscodeClient? _transcode;
   HttpServer? _server;
   Future<TunnelClient?> Function()? _tunnelProvider;
   String? _baseUrl;
@@ -60,13 +78,20 @@ class IoStreamProxy implements StreamProxy {
   }
 
   @override
-  String streamUrl(String trackId) {
+  String streamUrl(String trackId, {String? quality}) {
     final base = _baseUrl;
     if (base == null) {
       throw StateError('流代理尚未启动');
     }
-    return '$base/stream/${Uri.encodeComponent(trackId)}';
+    final encoded = Uri.encodeComponent(trackId);
+    if (quality == 'low' || quality == 'orig') {
+      return '$base/stream/$encoded?quality=$quality';
+    }
+    return '$base/stream/$encoded';
   }
+
+  @override
+  String lowStreamUrl(String trackId) => streamUrl(trackId, quality: 'low');
 
   @override
   String get baseUrl => _baseUrl ?? '';
@@ -86,6 +111,12 @@ class IoStreamProxy implements StreamProxy {
     if (server != null) {
       await server.close(force: true);
     }
+  }
+
+  static String? _normalizeQuality(String? raw) {
+    final value = (raw ?? '').trim().toLowerCase();
+    if (value == 'low' || value == 'orig' || value == 'auto') return value;
+    return null;
   }
 
   static String _stripExtension(String id) {
@@ -117,17 +148,27 @@ class IoStreamProxy implements StreamProxy {
         await response.close();
         return;
       }
-      // 兼容 /stream/{id}.{ext}（Poweramp 等播放器依赖扩展名识别格式），
-      // 内部查缓存与隧道转发仍使用不带扩展名的 /stream/{id}。
-      String trackId;
+      // 兼容 /stream/{id}.{ext}（Poweramp 等播放器依赖扩展名识别格式）与
+      // /stream/{id}.low.{ext}（省流变体），内部查缓存与隧道转发仍使用
+      // 不带扩展名与后缀的 /stream/{id}。
+      String rawId;
       try {
-        trackId = _stripExtension(
-          Uri.decodeComponent(path.substring('/stream/'.length)),
-        );
+        rawId = Uri.decodeComponent(path.substring('/stream/'.length));
       } catch (_) {
         response.statusCode = HttpStatus.notFound;
         await response.close();
         return;
+      }
+      var explicitQuality =
+          _normalizeQuality(request.uri.queryParameters['quality']);
+      String trackId;
+      final lowMatch =
+          RegExp(r'^(.*)\.low(?:\.[A-Za-z0-9]{1,5})?$').firstMatch(rawId);
+      if (lowMatch != null) {
+        trackId = lowMatch.group(1) ?? '';
+        explicitQuality ??= 'low';
+      } else {
+        trackId = _stripExtension(rawId);
       }
       if (trackId.isEmpty) {
         response.statusCode = HttpStatus.notFound;
@@ -135,10 +176,39 @@ class IoStreamProxy implements StreamProxy {
         return;
       }
       final upstreamPath = '/stream/${Uri.encodeComponent(trackId)}';
+      final policy = _policy;
+      var resolvedQuality = explicitQuality ??
+          (policy == null ? null : (policy.forceLow ? 'low' : 'auto'));
+      if (resolvedQuality == 'low') {
+        final supported = policy == null ? true : policy.transcodeSupported;
+        final unsupported = _transcode?.unsupported ?? false;
+        if (!supported || unsupported) resolvedQuality = 'auto';
+      }
+      var modeHeader = '';
+      if (policy != null) {
+        switch (policy.route) {
+          case StreamRoute.relay:
+            modeHeader = 'relay';
+            break;
+          case StreamRoute.direct:
+            modeHeader = 'direct';
+            break;
+          case StreamRoute.unknown:
+            modeHeader = '';
+            break;
+        }
+      }
       final cache = _cache;
       if (cache != null) {
+        final lowFirst = explicitQuality == 'low' ||
+            (explicitQuality != 'orig' && (policy?.relay ?? false));
+        final variants = lowFirst
+            ? const <String>[cacheVariantLow128, cacheVariantOrig]
+            : const <String>[cacheVariantOrig, cacheVariantLow128];
         try {
-          if (await cache.tryServe(request, trackId)) return;
+          for (final variant in variants) {
+            if (await cache.tryServeVariant(request, trackId, variant)) return;
+          }
         } catch (_) {
           // 本地缓存路径异常时直接结束本次请求，避免响应被重复写入
           try {
@@ -182,6 +252,10 @@ class IoStreamProxy implements StreamProxy {
       if (ifModifiedSince != null && ifModifiedSince.isNotEmpty) {
         headers['if-modified-since'] = ifModifiedSince;
       }
+      if (modeHeader.isNotEmpty) headers['x-stream-mode'] = modeHeader;
+      if (resolvedQuality != null && resolvedQuality.isNotEmpty) {
+        headers['x-stream-quality'] = resolvedQuality;
+      }
 
       TunnelResponse upstream;
       try {
@@ -218,6 +292,8 @@ class IoStreamProxy implements StreamProxy {
         'etag',
         'last-modified',
         'cache-control',
+        'x-stream-variant',
+        'x-stream-bitrate',
       ];
       for (final name in passthrough) {
         final value = upstream.headers[name];

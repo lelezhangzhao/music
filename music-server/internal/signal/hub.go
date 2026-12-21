@@ -32,6 +32,7 @@ type AgentStatus struct {
 	LastSeen         int64           `json:"last_seen"`
 	LibraryVersion   int64           `json:"library_version"`
 	PublicCandidates []PeerCandidate `json:"public_candidates"`
+	NatType          string          `json:"nat_type,omitempty"`
 }
 
 type Session struct {
@@ -42,6 +43,7 @@ type Session struct {
 	CreatedAt time.Time
 	ExpiresAt time.Time
 
+	ttl time.Duration
 	app *wsConn
 }
 
@@ -75,7 +77,7 @@ func randomID(n int) string {
 	return hex.EncodeToString(buf)
 }
 
-func (h *Hub) UpdateAgent(agentID string, version int64, candidates []PeerCandidate) {
+func (h *Hub) UpdateAgent(agentID string, version int64, candidates []PeerCandidate, natType string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	st, ok := h.agents[agentID]
@@ -88,6 +90,12 @@ func (h *Hub) UpdateAgent(agentID string, version int64, candidates []PeerCandid
 	}
 	if candidates != nil {
 		st.status.PublicCandidates = candidates
+	}
+	if natType != "" {
+		if len(natType) > 32 {
+			natType = natType[:32]
+		}
+		st.status.NatType = natType
 	}
 }
 
@@ -145,6 +153,7 @@ func (h *Hub) CreateSession(user, agentID string, ttl time.Duration) (*Session, 
 		User:      user,
 		CreatedAt: now,
 		ExpiresAt: now.Add(ttl),
+		ttl:       ttl,
 	}
 	h.sessions[s.ID] = s
 	cp := *s
@@ -164,16 +173,34 @@ func (h *Hub) StartCleanup(stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-t.C:
-			now := time.Now()
-			h.mu.Lock()
-			for id, s := range h.sessions {
-				if now.After(s.ExpiresAt) {
-					delete(h.sessions, id)
-				}
-			}
-			h.mu.Unlock()
+			h.cleanupExpired(time.Now())
 		}
 	}
+}
+
+// cleanupExpired drops idle expired sessions. Sessions with an attached app
+// websocket are kept: long-lived relayed playback keeps using the same
+// DataChannel even though the signaling session TTL has elapsed.
+func (h *Hub) cleanupExpired(now time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, s := range h.sessions {
+		if now.After(s.ExpiresAt) && s.app == nil {
+			delete(h.sessions, id)
+		}
+	}
+}
+
+// touchSession extends the signaling TTL when the app connection is active.
+func (h *Hub) touchSession(s *Session) {
+	if s == nil {
+		return
+	}
+	h.mu.Lock()
+	if s.ttl > 0 {
+		s.ExpiresAt = time.Now().Add(s.ttl)
+	}
+	h.mu.Unlock()
 }
 
 // ---- websocket plumbing ----
@@ -394,13 +421,14 @@ func (h *Hub) HandleAppWS(ws *websocket.Conn, sessionID, token string) {
 		s.app.close()
 	}
 	s.app = c
+	expiresAt := s.ExpiresAt.Unix()
 	h.mu.Unlock()
 
 	c.enqueue(map[string]any{
 		"type":       "session_ok",
 		"session_id": sessionID,
 		"agent_id":   agentID,
-		"expires_at": s.ExpiresAt.Unix(),
+		"expires_at": expiresAt,
 	})
 	log.Printf("signal: app attached session=%s agent=%s user=%s", sessionID, agentID, s.User)
 
@@ -415,6 +443,8 @@ func (h *Hub) HandleAppWS(ws *websocket.Conn, sessionID, token string) {
 	}()
 
 	readLoop(ws, func(data []byte) bool {
+		// Any message from the app keeps an active signaling session alive.
+		h.touchSession(s)
 		var msg incomingMsg
 		if err := json.Unmarshal(data, &msg); err != nil {
 			return true

@@ -10,10 +10,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
 import '../services/tunnel_client.dart';
+import '../stream/stream_policy.dart';
 import 'audio_cache_base.dart';
 
 const String _limitPrefsKey = 'audio_cache_limit_bytes';
-const int _indexVersion = 1;
+const int _indexVersion = 2;
 
 /// 与原生 StorageBridge 交互：公共缓存目录（内部存储/Music/yue）与授权状态。
 const MethodChannel _storageChannel =
@@ -91,6 +92,8 @@ class IoAudioCache extends AudioCache {
   final LinkedHashMap<String, Track> _queue = LinkedHashMap<String, Track>();
   final Map<String, Future<TunnelClient?> Function()> _providers =
       <String, Future<TunnelClient?> Function()>{};
+  final Map<String, String> _queueVariants = <String, String>{};
+  final Map<String, String> _queueModes = <String, String>{};
   final Set<String> _scheduled = <String>{};
   bool _pumping = false;
   Future<void> _saveChain = Future<void>.value();
@@ -196,6 +199,8 @@ class IoAudioCache extends AudioCache {
       _epoch++;
       _queue.clear();
       _providers.clear();
+      _queueVariants.clear();
+      _queueModes.clear();
       _scheduled.clear();
       _entries.clear();
       _usedBytes = 0;
@@ -365,7 +370,8 @@ class IoAudioCache extends AudioCache {
         }
         // 旧版本按 <trackId>.<ext> 命名，启动时迁移为「歌手 - 歌名.ext」，
         // 方便 Poweramp 等本地播放器在文件列表中识别。
-        final legacyName = '${_safeId(id)}.${_safeExt(entry.ext)}';
+        final legacyName =
+            '${_safeId(cacheTrackIdOf(id))}.${_safeExt(entry.ext)}';
         if (entry.file == legacyName) {
           final friendly = await _pickFileName(
             filesDir,
@@ -374,6 +380,7 @@ class IoAudioCache extends AudioCache {
             entry.title,
             entry.ext,
             ownFile: entry.file,
+            variant: entry.variant,
           );
           if (friendly != entry.file) {
             try {
@@ -387,6 +394,7 @@ class IoAudioCache extends AudioCache {
                 createdAt: entry.createdAt,
                 title: entry.title,
                 artist: entry.artist,
+                variant: entry.variant,
               );
               _entries[id] = entry;
               changed = true;
@@ -403,6 +411,7 @@ class IoAudioCache extends AudioCache {
             createdAt: entry.createdAt,
             title: entry.title,
             artist: entry.artist,
+            variant: entry.variant,
           );
           changed = true;
         }
@@ -512,8 +521,9 @@ class IoAudioCache extends AudioCache {
   @override
   void recordPlayback(
     Track track,
-    Future<TunnelClient?> Function() tunnelProvider,
-  ) {
+    Future<TunnelClient?> Function() tunnelProvider, {
+    StreamPolicy? policy,
+  }) {
     unawaited(() async {
       await _readyCompleter.future;
       if (!_supported) return;
@@ -522,16 +532,52 @@ class IoAudioCache extends AudioCache {
       stat.lastPlayedAt = DateTime.now().millisecondsSinceEpoch;
       _trimStats();
       _scheduleSave();
-      _enqueue(track, tunnelProvider);
+      _enqueue(track, tunnelProvider, policy);
     }());
   }
 
-  void _enqueue(Track track, Future<TunnelClient?> Function() tunnelProvider) {
-    if (_entries.containsKey(track.id)) return;
-    if (_scheduled.contains(track.id)) return;
-    _scheduled.add(track.id);
-    _queue[track.id] = track;
-    _providers[track.id] = tunnelProvider;
+  void _enqueue(
+    Track track,
+    Future<TunnelClient?> Function() tunnelProvider,
+    StreamPolicy? policy,
+  ) {
+    final needsLow = StreamPolicy.trackNeedsLow(track);
+    final preferLow = needsLow &&
+        policy != null &&
+        (policy.forceLow || (policy.relay && policy.relayLowBitrate));
+    if (preferLow) {
+      // Agent 尚不支持转码时不在中继下继续回填原文件，避免占满上行带宽。
+      if (!policy.transcodeSupported) return;
+      _enqueueVariant(
+        track,
+        tunnelProvider,
+        variant: cacheVariantLow128,
+        mode: policy.relay ? 'relay' : '',
+      );
+      return;
+    }
+    _enqueueVariant(
+      track,
+      tunnelProvider,
+      variant: cacheVariantOrig,
+      mode: (policy?.relay ?? false) ? 'relay' : '',
+    );
+  }
+
+  void _enqueueVariant(
+    Track track,
+    Future<TunnelClient?> Function() tunnelProvider, {
+    required String variant,
+    required String mode,
+  }) {
+    final entryKey = cacheEntryKey(track.id, variant);
+    if (_entries.containsKey(entryKey)) return;
+    if (_scheduled.contains(entryKey)) return;
+    _scheduled.add(entryKey);
+    _queue[entryKey] = track;
+    _providers[entryKey] = tunnelProvider;
+    _queueVariants[entryKey] = variant;
+    _queueModes[entryKey] = mode;
     unawaited(_pump());
   }
 
@@ -540,17 +586,19 @@ class IoAudioCache extends AudioCache {
     _pumping = true;
     try {
       while (_queue.isNotEmpty) {
-        final id = _queue.keys.first;
-        final track = _queue.remove(id)!;
-        final provider = _providers.remove(id);
+        final key = _queue.keys.first;
+        final track = _queue.remove(key)!;
+        final provider = _providers.remove(key);
+        final variant = _queueVariants.remove(key) ?? cacheVariantOrig;
+        final mode = _queueModes.remove(key) ?? '';
         try {
           if (provider != null) {
-            await _download(track, provider);
+            await _downloadVariant(track, key, variant, mode, provider);
           }
         } catch (e) {
           debugPrint('audio cache download failed ${track.id}: $e');
         } finally {
-          _scheduled.remove(id);
+          _scheduled.remove(key);
         }
       }
     } finally {
@@ -558,20 +606,24 @@ class IoAudioCache extends AudioCache {
     }
   }
 
-  Future<void> _download(
+  Future<void> _downloadVariant(
     Track track,
+    String entryKey,
+    String variant,
+    String mode,
     Future<TunnelClient?> Function() tunnelProvider,
   ) async {
     if (!_supported) return;
-    if (_entries.containsKey(track.id)) return;
-    if (track.size > _limitBytes) return;
+    if (_entries.containsKey(entryKey)) return;
+    final isLow = variant == cacheVariantLow128;
+    if (!isLow && track.size > _limitBytes) return;
     final filesDir = _filesDir;
     if (filesDir == null) return;
     final epoch = _epoch;
 
-    // 按元数据大小预估并预先腾出空间
-    if (track.size > 0) {
-      await _makeRoomFor(track.size, protectId: track.id);
+    // 按元数据大小预估并预先腾出空间（low 变体大小未知，转正后再按实际大小清理）
+    if (!isLow && track.size > 0) {
+      await _makeRoomFor(track.size, protectKey: entryKey);
     }
 
     TunnelClient? tunnel;
@@ -583,25 +635,40 @@ class IoAudioCache extends AudioCache {
     if (tunnel == null || tunnel.isClosed) return;
 
     final safeId = _safeId(track.id);
-    final tmp = File('${filesDir.path}/$safeId.part');
-    final written = await _downloadToTemp(
+    final tmp = File('${filesDir.path}/${isLow ? '$safeId.low' : safeId}.part');
+    final extraHeaders = isLow
+        ? <String, String>{
+            'x-stream-quality': 'low',
+            if (mode.isNotEmpty) 'x-stream-mode': mode,
+            'priority': 'background',
+            'flow-window': '65536',
+          }
+        : <String, String>{
+            if (mode.isNotEmpty) 'x-stream-mode': mode,
+          };
+    final outcome = await _downloadToTemp(
       tunnel: tunnel,
       path: '/stream/${Uri.encodeComponent(track.id)}',
       tmp: tmp,
-      metadataSize: track.size,
+      metadataSize: isLow ? 0 : track.size,
       epoch: epoch,
+      extraHeaders: extraHeaders,
+      requireVariant: isLow ? 'low' : null,
     );
-    if (written == null || epoch != _epoch) {
+    if (outcome == null || epoch != _epoch) {
       await _deleteIfExists(tmp);
       return;
     }
 
+    final ext =
+        isLow ? (outcome.ext.isEmpty ? 'mp3' : outcome.ext) : track.ext;
     final fileName = await _pickFileName(
       filesDir,
-      track.id,
+      entryKey,
       track.artist,
       track.title,
-      track.ext,
+      ext,
+      variant: variant,
     );
     try {
       final dest = File('${filesDir.path}/$fileName');
@@ -613,26 +680,29 @@ class IoAudioCache extends AudioCache {
         return;
       }
 
-      final old = _entries.remove(track.id);
+      final old = _entries.remove(entryKey);
       if (old != null) _usedBytes -= old.size;
-      _entries[track.id] = CacheEntryInfo(
+      _entries[entryKey] = CacheEntryInfo(
         file: fileName,
-        size: written,
-        ext: track.ext,
+        size: outcome.written,
+        ext: ext,
         createdAt: DateTime.now().millisecondsSinceEpoch,
         title: track.title,
         artist: track.artist,
+        variant: variant,
       );
-      _usedBytes += written;
+      _usedBytes += outcome.written;
       if (_usedBytes < 0) _usedBytes = 0;
       await _save();
       unawaited(scanMediaFiles([dest.path]));
       await _enforceInternal();
       _notify();
-      debugPrint('audio cache stored ${track.id} size=$written');
+      debugPrint(
+        'audio cache stored $entryKey size=${outcome.written} variant=$variant',
+      );
     } catch (e) {
       await _deleteIfExists(tmp);
-      debugPrint('audio cache store failed ${track.id}: $e');
+      debugPrint('audio cache store failed $entryKey: $e');
     }
   }
 
@@ -641,18 +711,21 @@ class IoAudioCache extends AudioCache {
   /// 通过 Range 分片拉取：每片独立请求，播放中片间让出带宽；若对端不支持
   /// Range（返回 200）则回退为整首流式下载。完整性优先以服务端总长度为准，
   /// 缺失时回退到曲目元数据大小，两者都无法确定时放弃缓存，避免半截文件转正。
-  Future<int?> _downloadToTemp({
+  Future<_DownloadOutcome?> _downloadToTemp({
     required TunnelClient tunnel,
     required String path,
     required File tmp,
     required int metadataSize,
     required int epoch,
+    Map<String, String> extraHeaders = const <String, String>{},
+    String? requireVariant,
   }) async {
     var total = metadataSize > 0 ? metadataSize : 0;
     if (total > _limitBytes) return null;
     IOSink? sink;
     var written = 0;
     var offset = 0;
+    var ext = '';
     try {
       sink = tmp.openWrite();
       while (true) {
@@ -667,10 +740,23 @@ class IoAudioCache extends AudioCache {
             path,
             headers: <String, String>{
               'range': 'bytes=$offset-$requestEnd',
+              ...extraHeaders,
             },
           ).timeout(_requestTimeout);
         } catch (_) {
           return null;
+        }
+        if (requireVariant != null && requireVariant.isNotEmpty) {
+          final got = (response.headers['x-stream-variant'] ?? '').trim();
+          if (got != requireVariant) {
+            // 对端未提供目标变体（如回退成原文件）：放弃缓存，
+            // 避免把原文件误存为省流变体。
+            response.cancel();
+            return null;
+          }
+        }
+        if (ext.isEmpty) {
+          ext = _extFromContentType(response.headers['content-type']);
         }
 
         if (response.status == HttpStatus.partialContent) {
@@ -726,7 +812,7 @@ class IoAudioCache extends AudioCache {
     }
     if (epoch != _epoch || _disposed) return null;
     if (written <= 0 || written != total) return null;
-    return written;
+    return _DownloadOutcome(written: written, total: total, ext: ext);
   }
 
   Future<int> _pumpChunk(
@@ -805,11 +891,24 @@ class IoAudioCache extends AudioCache {
     return _enforceInternal();
   }
 
+  /// 构造淘汰保护集合：正在播放曲目的所有变体 + 当前正在下载的条目。
+  Set<String> _protectKeys({String? protectEntryKey}) {
+    final protect = <String>{};
+    final nowPlaying = _nowPlayingId;
+    if (nowPlaying != null && nowPlaying.isNotEmpty) {
+      for (final key in _entries.keys) {
+        if (cacheTrackIdOf(key) == nowPlaying) protect.add(key);
+      }
+    }
+    if (protectEntryKey != null && protectEntryKey.isNotEmpty) {
+      protect.add(protectEntryKey);
+    }
+    return protect;
+  }
+
   Future<int> _enforceInternal() async {
     if (!_supported || _usedBytes <= _limitBytes) return 0;
-    final protect = <String>{
-      if (_nowPlayingId != null) _nowPlayingId!,
-    };
+    final protect = _protectKeys();
     final order = computeEvictionOrder(_entries, _stats, protect: protect);
     var removed = 0;
     for (final id in order) {
@@ -818,7 +917,7 @@ class IoAudioCache extends AudioCache {
       if (entry == null) continue;
       await _deleteEntry(id, entry);
       removed++;
-      final stat = _stats[id];
+      final stat = _stats[cacheTrackIdOf(id)];
       debugPrint('audio cache evicted $id '
           '(plays=${stat?.playCount ?? 0} '
           'last=${stat?.lastPlayedAt ?? 0} size=${entry.size})');
@@ -831,13 +930,10 @@ class IoAudioCache extends AudioCache {
   }
 
   /// 缓存新歌前腾空间：按同一淘汰规则删到「已用 + 新增 <= 上限」。
-  Future<void> _makeRoomFor(int incomingSize, {String? protectId}) async {
+  Future<void> _makeRoomFor(int incomingSize, {String? protectKey}) async {
     if (incomingSize <= 0) return;
     if (_usedBytes + incomingSize <= _limitBytes) return;
-    final protect = <String>{
-      if (_nowPlayingId != null) _nowPlayingId!,
-      if (protectId != null) protectId,
-    };
+    final protect = _protectKeys(protectEntryKey: protectKey);
     final order = computeEvictionOrder(_entries, _stats, protect: protect);
     var removed = 0;
     for (final id in order) {
@@ -876,6 +972,8 @@ class IoAudioCache extends AudioCache {
     _epoch++;
     _queue.clear();
     _providers.clear();
+    _queueVariants.clear();
+    _queueModes.clear();
     _scheduled.clear();
     final filesDir = _filesDir;
     if (filesDir != null) {
@@ -908,11 +1006,40 @@ class IoAudioCache extends AudioCache {
   // 缓存命中：直接以本地文件响应 Range 请求
   // ---------------------------------------------------------------------------
 
-  /// 若 [trackId] 有完整缓存则直接写响应并返回 true；未命中返回 false。
+  @override
+  bool hasVariant(String trackId, String variant) =>
+      _entries.containsKey(cacheEntryKey(trackId, variant));
+
+  @override
+  List<String> availableVariants(String trackId) {
+    final out = <String>[];
+    for (final entry in _entries.entries) {
+      if (cacheTrackIdOf(entry.key) == trackId) out.add(entry.value.variant);
+    }
+    return out;
+  }
+
+  @override
+  String? cachedPath(String trackId, {String variant = cacheVariantOrig}) {
+    final entry = _entries[cacheEntryKey(trackId, variant)];
+    final filesDir = _filesDir;
+    if (entry == null || filesDir == null) return null;
+    return '${filesDir.path}/${entry.file}';
+  }
+
+  /// 若 [trackId] 的原文件有完整缓存则直接写响应并返回 true；未命中返回 false。
   ///
   /// 所有可能在写响应头之前失败的步骤都会返回 false，交由上层走隧道；
   /// 一旦开始写响应，异常都在内部消化并返回 true。
-  Future<bool> tryServe(HttpRequest request, String trackId) async {
+  Future<bool> tryServe(HttpRequest request, String trackId) =>
+      tryServeVariant(request, trackId, cacheVariantOrig);
+
+  /// 若 [trackId] 的 [variant] 变体有完整缓存则直接响应并返回 true。
+  Future<bool> tryServeVariant(
+    HttpRequest request,
+    String trackId,
+    String variant,
+  ) async {
     // 缓存索引尚在异步初始化时最多等一小段时间，避免请求无限挂起拖死播放器。
     if (!_readyCompleter.isCompleted) {
       try {
@@ -922,7 +1049,7 @@ class IoAudioCache extends AudioCache {
       }
     }
     if (!_supported) return false;
-    final entry = _entries[trackId];
+    final entry = _entries[cacheEntryKey(trackId, variant)];
     if (entry == null) return false;
     final filesDir = _filesDir;
     if (filesDir == null) return false;
@@ -936,7 +1063,13 @@ class IoAudioCache extends AudioCache {
     }
     if (total <= 0) return false;
     try {
-      await _serveFileRange(request, file, total, entry.ext);
+      await _serveFileRange(
+        request,
+        file,
+        total,
+        entry.ext,
+        variant: entry.variant,
+      );
     } catch (_) {
       try {
         await request.response.close();
@@ -949,12 +1082,17 @@ class IoAudioCache extends AudioCache {
     HttpRequest request,
     File file,
     int total,
-    String ext,
-  ) async {
+    String ext, {
+    String variant = cacheVariantOrig,
+  }) async {
     final response = request.response;
     response.headers.set('content-type', _contentType(ext));
     response.headers.set('accept-ranges', 'bytes');
     response.headers.set('cache-control', 'private, max-age=3600');
+    response.headers.set(
+      'x-stream-variant',
+      variant == cacheVariantLow128 ? 'low' : 'orig',
+    );
 
     var start = 0;
     var end = total - 1;
@@ -1039,6 +1177,37 @@ class IoAudioCache extends AudioCache {
     }
   }
 
+  /// 根据响应头 content-type 推导转码产物的文件扩展名。
+  static String _extFromContentType(String? header) {
+    final value = (header ?? '').split(';').first.trim().toLowerCase();
+    switch (value) {
+      case 'audio/mpeg':
+      case 'audio/mp3':
+        return 'mp3';
+      case 'audio/aac':
+      case 'audio/aacp':
+        return 'aac';
+      case 'audio/mp4':
+      case 'audio/x-m4a':
+      case 'audio/m4a':
+        return 'm4a';
+      case 'audio/ogg':
+      case 'application/ogg':
+        return 'ogg';
+      case 'audio/flac':
+      case 'audio/x-flac':
+        return 'flac';
+      case 'audio/wav':
+      case 'audio/x-wav':
+      case 'audio/wave':
+        return 'wav';
+      case 'audio/opus':
+        return 'opus';
+      default:
+        return '';
+    }
+  }
+
   static String _safeId(String id) =>
       id.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
 
@@ -1091,58 +1260,80 @@ class IoAudioCache extends AudioCache {
     return _truncateBytes(combined, 180).trim();
   }
 
-  Set<String> _takenFileNames(String trackId) => {
+  Set<String> _takenFileNames(String entryKey) => {
         for (final e in _entries.entries)
-          if (e.key != trackId) e.value.file,
+          if (e.key != entryKey) e.value.file,
       };
 
-  /// 选择不与其他缓存冲突的文件名；元数据为空时回退到 `<trackId>.<ext>`。
+  /// 选择不与其他缓存冲突的文件名；元数据为空时回退到
+  /// `<trackId>.<ext>`（low 变体为 `<trackId>-low.<ext>`）。
   Future<String> _pickFileName(
     Directory filesDir,
-    String trackId,
+    String entryKey,
     String artist,
     String title,
     String ext, {
     String? ownFile,
+    String variant = cacheVariantOrig,
   }) async {
     final suffix = _safeExt(ext);
     final base = _friendlyBase(artist, title);
-    final safeId = _safeId(trackId);
-    if (base.isEmpty) {
-      final fallback = '$safeId.$suffix';
+    final safeId = _safeId(cacheTrackIdOf(entryKey));
+    final isLow = variant != cacheVariantOrig && variant.isNotEmpty;
+    final variantTag = variant == cacheVariantLow128 ? '128K' : variant;
+    final displayBase =
+        isLow && base.isNotEmpty ? '$base ($variantTag)' : base;
+    final fallbackBase = isLow ? '$safeId-low' : safeId;
+    if (displayBase.isEmpty) {
+      final fallback = '$fallbackBase.$suffix';
       if (fallback == ownFile) return fallback;
-      final taken = _takenFileNames(trackId);
+      final taken = _takenFileNames(entryKey);
       if (!taken.contains(fallback) &&
           !await File('${filesDir.path}/$fallback').exists()) {
         return fallback;
       }
-      return _dedupeName(filesDir, safeId, suffix, trackId, ownFile: ownFile);
+      return _dedupeName(
+        filesDir,
+        fallbackBase,
+        suffix,
+        entryKey,
+        ownFile: ownFile,
+        fallbackBase: fallbackBase,
+      );
     }
-    final candidate = '$base.$suffix';
+    final candidate = '$displayBase.$suffix';
     if (candidate == ownFile) return candidate;
-    final taken = _takenFileNames(trackId);
+    final taken = _takenFileNames(entryKey);
     if (!taken.contains(candidate) &&
         !await File('${filesDir.path}/$candidate').exists()) {
       return candidate;
     }
-    return _dedupeName(filesDir, base, suffix, trackId, ownFile: ownFile);
+    return _dedupeName(
+      filesDir,
+      displayBase,
+      suffix,
+      entryKey,
+      ownFile: ownFile,
+      fallbackBase: fallbackBase,
+    );
   }
 
   Future<String> _dedupeName(
     Directory filesDir,
     String base,
     String suffix,
-    String trackId, {
+    String entryKey, {
     String? ownFile,
+    String? fallbackBase,
   }) async {
-    final taken = _takenFileNames(trackId);
+    final taken = _takenFileNames(entryKey);
     for (var i = 2; i <= 999; i++) {
       final candidate = '$base ($i).$suffix';
       if (candidate == ownFile) return candidate;
       if (taken.contains(candidate)) continue;
       if (!await File('${filesDir.path}/$candidate').exists()) return candidate;
     }
-    return '${_safeId(trackId)}.$suffix';
+    return '${fallbackBase ?? _safeId(cacheTrackIdOf(entryKey))}.$suffix';
   }
 
   void _notify() {
@@ -1160,6 +1351,18 @@ class IoAudioCache extends AudioCache {
     }
     super.dispose();
   }
+}
+
+class _DownloadOutcome {
+  const _DownloadOutcome({
+    required this.written,
+    required this.total,
+    required this.ext,
+  });
+
+  final int written;
+  final int total;
+  final String ext;
 }
 
 class _RangeSpec {
