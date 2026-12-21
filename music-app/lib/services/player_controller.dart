@@ -12,6 +12,7 @@ import '../stream/stream_proxy.dart';
 import 'audio_focus.dart';
 import 'bluetooth_autoplay.dart';
 import 'connection_manager.dart';
+import 'daily_prefetch.dart';
 import 'play_queue.dart';
 import 'playback_fader.dart';
 import 'playback_history.dart';
@@ -46,6 +47,10 @@ class PlayerController extends ChangeNotifier
       applyVolume: (volume) => _player.setVolume(volume),
     );
     _fader.reset(_volumeState.gain);
+    _dailyPrefetch = DailyPrefetchCoordinator(
+      cache: cache,
+      isEnabled: () => _prefs?.getBool(kDailyPrefetchEnabledPref) ?? true,
+    );
     _restoreSnapshot();
     _focus = createAudioFocusCoordinator();
     // 音频焦点/耳机拔出由 audio_session 统一管理，播放器原生侧不再自行申请焦点。
@@ -154,6 +159,7 @@ class PlayerController extends ChangeNotifier
   final AudioPlayer _player = AudioPlayer();
   late final PlaybackFader _fader;
   late final AudioFocusCoordinator _focus;
+  late final DailyPrefetchCoordinator _dailyPrefetch;
   Future<void>? _audioContextFuture;
 
   StreamSubscription<Duration>? _posSub;
@@ -277,6 +283,7 @@ class PlayerController extends ChangeNotifier
     _queueSource = source;
     _queueSourceTracked = true;
     _schedulePersist();
+    if (playing) _scheduleDailyPrefetch();
     notifyListeners();
     return true;
   }
@@ -295,6 +302,11 @@ class PlayerController extends ChangeNotifier
     if (kept) {
       current = _queue.current;
       _schedulePersist();
+      if (playing) {
+        _scheduleDailyPrefetch();
+      } else {
+        _dailyPrefetch.cancel();
+      }
       notifyListeners();
       return true;
     }
@@ -325,6 +337,7 @@ class PlayerController extends ChangeNotifier
     _fader.reset(0);
     cache?.setNowPlaying(current?.id);
     cache?.setPlaybackActive(false);
+    _dailyPrefetch.cancel();
     _schedulePersist();
     notifyListeners();
     return true;
@@ -372,6 +385,7 @@ class PlayerController extends ChangeNotifier
       _schedulePersist();
       notifyListeners();
       unawaited(_fader.fadeIn(target: volume));
+      _scheduleDailyPrefetch();
     } catch (e) {
       if (_disposed || seq != _playSequence) return;
       error = '恢复播放失败：$e';
@@ -398,6 +412,7 @@ class PlayerController extends ChangeNotifier
       if (_disposed || seq != _playSequence) return;
       playing = false;
       cache?.setPlaybackActive(false);
+      _dailyPrefetch.cancel();
       if (releaseAudioFocus) unawaited(_focus.setActive(false));
       _schedulePersist();
       notifyListeners();
@@ -487,6 +502,7 @@ class PlayerController extends ChangeNotifier
     _queue.setMode(mode);
     unawaited(_prefs?.setString('playback_mode', mode.name));
     _schedulePersist();
+    if (playing) _scheduleDailyPrefetch();
     notifyListeners();
   }
 
@@ -506,6 +522,7 @@ class PlayerController extends ChangeNotifier
       ended = true;
       playing = false;
       cache?.setPlaybackActive(false);
+      _dailyPrefetch.cancel();
       _interruptedForResume = false;
       _focusDucked = false;
       unawaited(_focus.setActive(false));
@@ -520,6 +537,7 @@ class PlayerController extends ChangeNotifier
     if (_disposed || _queue.isEmpty) return;
     final track = _queue.current;
     if (track == null) return;
+    _dailyPrefetch.cancel(clear: false);
     final seq = ++_playSequence;
     if (startAt == Duration.zero || track.id != _lastStartedTrackId) {
       _stallRecoverCount = 0;
@@ -554,10 +572,16 @@ class PlayerController extends ChangeNotifier
       }
 
       final policy = this.policy;
-      if (policy != null) {
-        final wantsLow = policy.shouldPrepareLow(track);
+      // 曲目边界升档：原文件已有完整缓存且未强制省流时，直接请求本地 orig；
+      // 不在当前曲播放中切源，保证切换无间隙。
+      final origCached =
+          cache?.hasVariant(track.id, cacheVariantOrig) ?? false;
+      final useOrig = origCached && !(policy?.forceLow ?? false);
+      final lowCached =
+          cache?.hasVariant(track.id, cacheVariantLow128) ?? false;
+      if (policy != null && !useOrig && policy.shouldPrepareLow(track)) {
         final transcoder = transcode;
-        if (wantsLow && !policy.transcodeSupported && transcoder != null) {
+        if (!policy.transcodeSupported && transcoder != null) {
           // 首次中继/强制省流播放：先探测 Agent 是否支持转码。
           try {
             final status = await transcoder
@@ -567,8 +591,9 @@ class PlayerController extends ChangeNotifier
           } catch (_) {}
           if (_disposed || seq != _playSequence) return;
         }
-        if (wantsLow && policy.transcodeSupported && transcoder != null) {
-          // 起播前等待 low 变体就绪（Agent 端超时后回退原文件）。
+        if (policy.transcodeSupported && transcoder != null && !lowCached) {
+          // 起播前等待 low 变体就绪（Agent 端超时后回退原文件）；
+          // 本地已有 low 缓存时直接命中缓存，无需等待转码准备。
           try {
             final result = await transcoder
                 .prepare(
@@ -592,7 +617,7 @@ class PlayerController extends ChangeNotifier
 
       final url = proxy.streamUrl(
         track.id,
-        quality: policy?.qualityFor(track).wireName,
+        quality: policy?.qualityFor(track, origCached: useOrig).wireName,
       );
       await _player.stop();
       if (_disposed || seq != _playSequence) return;
@@ -614,8 +639,10 @@ class PlayerController extends ChangeNotifier
       // 记录播放次数/时间，并在后台把这首歌缓存到本机（下次直接本地播放）
       cache?.recordPlayback(track, connection.ensureTunnel, policy: policy);
       history?.record(track);
+      _scheduleDailyPrefetch();
     } catch (e) {
       if (_disposed || seq != _playSequence) return;
+      _dailyPrefetch.cancel();
       // 超时后底层可能仍在准备并迟到起播，主动停止一次避免“幽灵播放”。
       unawaited(_player.stop().catchError((Object _) {}));
       unawaited(_focus.setActive(false));
@@ -626,6 +653,25 @@ class PlayerController extends ChangeNotifier
       _fader.reset(0);
       error = '播放失败：${_describeError(e)}';
       notifyListeners();
+    }
+  }
+
+  /// 为当日每日推荐队列调度下一首预取（非当日来源会立即清理预取）。
+  void _scheduleDailyPrefetch() {
+    _dailyPrefetch.schedule(
+      queueSource: _queueSource,
+      upcomingProvider: () => _queue.upcoming(limit: 1),
+      isPlaying: () => !_disposed && playing && _sourceReady && error == null,
+      tunnelProvider: connection.ensureTunnel,
+      policy: policy,
+    );
+  }
+
+  /// 偏好开关变化后重新评估预取（例如刚在设置里打开每日下一首预取）。
+  void refreshDailyPrefetch() {
+    if (_disposed || current == null) return;
+    if (playing && _sourceReady && error == null) {
+      _scheduleDailyPrefetch();
     }
   }
 
@@ -862,6 +908,7 @@ class PlayerController extends ChangeNotifier
     _completeSub?.cancel();
     _stateSub?.cancel();
     _eventSub?.cancel();
+    _dailyPrefetch.dispose();
     unawaited(_focus.dispose());
     _player.dispose();
     super.dispose();

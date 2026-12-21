@@ -3,6 +3,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
 import '../services/app_controller.dart';
+import '../services/daily_prefetch.dart';
 import '../services/daily_recommend.dart';
 import '../services/player_controller.dart';
 import 'player_bar.dart';
@@ -22,7 +23,7 @@ class DailyRecommendPage extends StatefulWidget {
   /// 注入用：返回 DailyRecommendState；默认走真实 service。
   final Future<DailyRecommendState> Function()? loader;
 
-  /// 注入用：(tracks, index)；默认 controller.player?.playFrom(tracks, index)。
+  /// 注入用：(tracks, index)；默认 controller.player?.playFrom(tracks, index, source: daily:date)。
   final Future<void> Function(List<Track> tracks, int index)? onPlay;
 
   @override
@@ -94,7 +95,9 @@ class _DailyRecommendPageState extends State<DailyRecommendPage> {
     if (onPlay != null) {
       await onPlay(tracks, index);
     } else {
-      await widget.controller.player?.playFrom(tracks, index);
+      final date = _state?.date ?? dailyDateKey(DateTime.now());
+      await widget.controller.player
+          ?.playFrom(tracks, index, source: dailyQueueSource(date));
     }
   }
 

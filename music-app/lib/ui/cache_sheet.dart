@@ -224,7 +224,7 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
               ),
               const Spacer(),
               Text(
-                '${stats.entryCount} 首已缓存',
+                '${stats.trackCount} 首已缓存',
                 style: const TextStyle(
                   fontSize: 12,
                   color: AppColors.textSecondary,
@@ -266,6 +266,14 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
                     ),
                   ],
                 ),
+                const SizedBox(height: 4),
+                Text(
+                  '原文件 ${stats.origCount} 首 · 省流 128K ${stats.lowCount} 首',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    color: AppColors.textSecondary,
+                  ),
+                ),
                 const SizedBox(height: 10),
                 ClipRRect(
                   borderRadius: BorderRadius.circular(999),
@@ -278,6 +286,40 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    const Text(
+                      '省流 128K 独立配额',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                    const Spacer(),
+                    Text(
+                      '${formatCacheBytes(stats.lowBytes)} / '
+                      '${formatCacheBytes(stats.lowLimitBytes)}',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(999),
+                  child: LinearProgressIndicator(
+                    value: stats.lowLimitBytes > 0
+                        ? (stats.lowBytes / stats.lowLimitBytes).clamp(0.0, 1.0)
+                        : 0.0,
+                    minHeight: 4,
+                    backgroundColor: AppColors.border,
+                    valueColor:
+                        const AlwaysStoppedAnimation<Color>(AppColors.success),
+                  ),
+                ),
               ],
             ),
           ),
@@ -285,6 +327,8 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
           _buildLocationCard(stats, cache),
           const SizedBox(height: 12),
           _buildPowerampCard(stats),
+          const SizedBox(height: 12),
+          _buildDailyPrefetchCard(),
           const SizedBox(height: 12),
           _buildBluetoothCard(),
           const SizedBox(height: 18),
@@ -353,7 +397,10 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
                 SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    '超过上限时，自动删除播放次数最少、最久未播放的歌曲；正在播放的歌曲不会被清理。',
+                    '中继省流的歌曲会先缓存 128K 省流版、完整后再后台缓存高码率原文件；'
+                    '超过总上限时优先删除高码率原文件，省流 128K 有独立配额（默认 5 GB），'
+                    '同曲已缓存原文件后超过 7 天未命中的 128K 副本会自动清理；'
+                    '正在播放与预取中的歌曲不会被清理。',
                     style: TextStyle(
                       fontSize: 12,
                       height: 1.4,
@@ -545,6 +592,54 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
               ),
             ),
           ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDailyPrefetchCard() {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.surfaceHigh,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.auto_awesome_rounded,
+              size: 18, color: AppColors.accent),
+          const SizedBox(width: 8),
+          const Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '每日推荐下一首预取',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+                SizedBox(height: 3),
+                Text(
+                  '播放当日推荐列表时提前缓存下一首（先 128K 保底，再后台缓存原文件），切换下一首更流畅。',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    height: 1.35,
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Switch(
+            key: const ValueKey('daily-prefetch-switch'),
+            value: widget.controller.dailyPrefetchEnabled,
+            onChanged: (value) =>
+                widget.controller.setDailyPrefetchEnabled(value),
+          ),
         ],
       ),
     );

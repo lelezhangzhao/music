@@ -85,6 +85,31 @@ void main() {
       expect(policy.qualityFor(flacTrack), StreamQuality.low);
     });
 
+    test('已缓存原文件时起播自动升档 orig，强制 low 例外', () {
+      final policy = StreamPolicy(
+        route: StreamRoute.relay,
+        transcodeSupported: true,
+      );
+      expect(policy.qualityFor(flacTrack), StreamQuality.low);
+      // 原文件已在本地缓存：曲目边界直接请求 orig（本地命中）
+      expect(
+        policy.qualityFor(flacTrack, origCached: true),
+        StreamQuality.orig,
+      );
+      // 重曲目在直连/未知链路同样优先本地 orig
+      policy.syncRoute(StreamRoute.unknown);
+      expect(
+        policy.qualityFor(flacTrack, origCached: true),
+        StreamQuality.orig,
+      );
+      // 强制省流优先 low
+      policy.forceLow = true;
+      expect(policy.qualityFor(flacTrack, origCached: true), StreamQuality.low);
+      // 非重曲目始终 orig
+      policy.forceLow = false;
+      expect(policy.qualityFor(mp3Track, origCached: false), StreamQuality.orig);
+    });
+
     test('变更通知去重与 reset/markTranscodeUnsupported 行为', () {
       final policy = StreamPolicy();
       var notified = 0;

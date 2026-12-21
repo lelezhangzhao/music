@@ -126,6 +126,99 @@ void main() {
     expect(r.bytes.first, data.first);
     expect(tunnel.paths, isEmpty);
   });
+
+  test('流代理：高低双缓存共存时按请求档位命中（low 优先低，其它优先高）',
+      () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('stream_proxy_both_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final filesDir = Directory('${tmp.path}/audio_cache/files');
+    await filesDir.create(recursive: true);
+    final origData = List<int>.generate(8000, (i) => (i + 1) & 0xff);
+    final lowData = List<int>.generate(5000, (i) => (i + 7) & 0xff);
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    await File('${filesDir.path}/歌手 - 歌.flac').writeAsBytes(origData);
+    await File('${filesDir.path}/歌手 - 歌 (128K).mp3').writeAsBytes(lowData);
+    await File('${tmp.path}/audio_cache/index.json')
+        .writeAsString(jsonEncode(<String, dynamic>{
+      'version': 3,
+      'entries': {
+        'abc': {
+          'file': '歌手 - 歌.flac',
+          'size': origData.length,
+          'ext': 'flac',
+          'created_at': 1,
+          'title': '歌',
+          'artist': '歌手',
+          'variant': 'orig',
+          'last_used_at': nowMs,
+        },
+        'abc@low128': {
+          'file': '歌手 - 歌 (128K).mp3',
+          'size': lowData.length,
+          'ext': 'mp3',
+          'created_at': 1,
+          'title': '歌',
+          'artist': '歌手',
+          'variant': 'low128',
+          'last_used_at': nowMs,
+        },
+      },
+      'stats': <String, dynamic>{},
+    }));
+    final cache = IoAudioCache(directory: tmp);
+    await cache.ensureInitialized();
+    final policy = StreamPolicy(
+      route: StreamRoute.relay,
+      transcodeSupported: true,
+    );
+    final proxy = createStreamProxy(cache: cache, policy: policy);
+    final tunnel = _RecordingTunnel();
+    await proxy.start(() async => tunnel);
+    addTearDown(() async {
+      await proxy.stop();
+      cache.dispose();
+    });
+
+    // 默认 auto：优先命中高码率原文件
+    final auto = await _get(
+      proxy.baseUrl,
+      '/stream/abc',
+      headers: const <String, String>{'range': 'bytes=0-99'},
+    );
+    expect(auto.status, 206);
+    expect(auto.headers['x-stream-variant'], 'orig');
+    expect(auto.headers['content-type'], 'audio/flac');
+    expect(auto.bytes.length, 100);
+    expect(auto.bytes.first, origData.first);
+
+    // 显式 low：优先命中 128K 副本
+    final low = await _get(
+      proxy.baseUrl,
+      '/stream/abc?quality=low',
+      headers: const <String, String>{'range': 'bytes=0-99'},
+    );
+    expect(low.status, 206);
+    expect(low.headers['x-stream-variant'], 'low');
+    expect(low.headers['content-type'], 'audio/mpeg');
+    expect(low.bytes.first, lowData.first);
+
+    // 显式 orig：优先命中高码率原文件
+    final orig = await _get(
+      proxy.baseUrl,
+      '/stream/abc.flac?quality=orig',
+      headers: const <String, String>{'range': 'bytes=0-99'},
+    );
+    expect(orig.status, 206);
+    expect(orig.headers['x-stream-variant'], 'orig');
+    expect(orig.bytes.first, origData.first);
+
+    expect(tunnel.paths, isEmpty);
+  });
 }
 
 class _Result {

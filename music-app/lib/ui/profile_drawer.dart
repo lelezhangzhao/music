@@ -106,7 +106,7 @@ class _ProfileDrawerBody extends StatelessWidget {
     final favorites = controller.favorites.length;
     final historyCount = controller.playbackHistory?.length ?? 0;
     final cacheSupported = stats?.supported == true;
-    final entryCount = cacheSupported ? '${stats!.entryCount} 首' : '—';
+    final entryCount = cacheSupported ? '${stats!.trackCount} 首' : '—';
     final usedBytes = cacheSupported ? formatCacheBytes(stats!.usedBytes) : '—';
     final connection = controller.connection;
 
@@ -235,7 +235,7 @@ class _ProfileDrawerBody extends StatelessWidget {
                         icon: Icons.sd_storage_rounded,
                         title: '缓存设置',
                         subtitle: cacheSupported
-                            ? '已缓存 ${stats!.entryCount} 首 · ${formatCacheBytes(stats.usedBytes)}'
+                            ? '已缓存 ${stats!.trackCount} 首 · ${formatCacheBytes(stats.usedBytes)}'
                             : '当前平台不支持本地缓存',
                         onTap: () => onAction(ProfileAction.cache),
                       ),

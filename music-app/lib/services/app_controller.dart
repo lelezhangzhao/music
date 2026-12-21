@@ -14,6 +14,7 @@ import 'app_update_controller.dart';
 import 'audio_route.dart';
 import 'bluetooth_autoplay.dart';
 import 'connection_manager.dart';
+import 'daily_prefetch.dart';
 import 'favorites_sync.dart';
 import 'lyrics_controller.dart';
 import 'media/media_session.dart';
@@ -104,6 +105,23 @@ class AppController extends ChangeNotifier {
 
   /// 是否启用蓝牙耳机自动播放/断开自动暂停（默认开启）。
   bool bluetoothAutoPlay = true;
+
+  /// 是否启用「每日推荐下一首预取」（默认开启）。
+  bool get dailyPrefetchEnabled =>
+      _prefs?.getBool(kDailyPrefetchEnabledPref) ?? true;
+
+  /// 手动开关「每日推荐下一首预取」（播放当日推荐列表时提前缓存下一首）。
+  Future<void> setDailyPrefetchEnabled(bool value) async {
+    try {
+      await _prefs?.setBool(kDailyPrefetchEnabledPref, value);
+    } catch (_) {}
+    if (value) {
+      player?.refreshDailyPrefetch();
+    } else {
+      audioCache?.clearPrefetch();
+    }
+    _notify();
+  }
 
   final Map<String, Track> favorites = <String, Track>{};
 

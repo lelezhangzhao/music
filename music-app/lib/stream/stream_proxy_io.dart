@@ -200,8 +200,9 @@ class IoStreamProxy implements StreamProxy {
       }
       final cache = _cache;
       if (cache != null) {
-        final lowFirst = explicitQuality == 'low' ||
-            (explicitQuality != 'orig' && (policy?.relay ?? false));
+        // 显式 low（含中继省流起播）优先命中低码率副本并回退原文件；
+        // 其它请求（含 auto/orig）优先命中高码率原文件，缺失时再回退 128K。
+        final lowFirst = explicitQuality == 'low';
         final variants = lowFirst
             ? const <String>[cacheVariantLow128, cacheVariantOrig]
             : const <String>[cacheVariantOrig, cacheVariantLow128];

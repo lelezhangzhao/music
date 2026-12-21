@@ -540,7 +540,7 @@ void main() {
     cache.dispose();
   });
 
-  test('中继省流：Agent 支持转码时只缓存 low 变体并带省流请求头', () async {
+  test('中继省流：Agent 支持转码时先缓存 low 再后台缓存原文件', () async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
     addTearDown(() async {
@@ -548,20 +548,22 @@ void main() {
         await tmp.delete(recursive: true);
       } catch (_) {}
     });
-    final cache = IoAudioCache(directory: tmp);
+    final now = 1700000000000;
+    final cache = IoAudioCache(directory: tmp, nowMs: () => now);
     await cache.ensureInitialized();
-    final data = List<int>.generate(300000, (i) => (i * 13) & 0xff);
+    final lowData = List<int>.generate(120000, (i) => (i * 7) & 0xff);
+    final origData = List<int>.generate(200000, (i) => (i * 13) & 0xff);
     final tunnel = _FakeTunnel(
-      data,
-      variant: 'low',
-      contentType: 'audio/mpeg',
+      origData,
+      lowData: lowData,
+      contentType: 'audio/flac',
     );
     const track = Track(
       id: 'h1',
       title: '重曲',
       artist: '歌手',
       ext: 'flac',
-      size: 300000,
+      size: 200000,
       duration: 10,
     );
     final policy = StreamPolicy(
@@ -569,39 +571,72 @@ void main() {
       transcodeSupported: true,
     );
     cache.recordPlayback(track, () async => tunnel, policy: policy);
-    await _waitFor(() => cache.hasVariant('h1', cacheVariantLow128));
+    await _waitFor(() =>
+        cache.hasVariant('h1', cacheVariantLow128) &&
+        cache.hasVariant('h1', cacheVariantOrig));
 
-    expect(cache.stats.entryCount, 1);
-    expect(cache.availableVariants('h1'), [cacheVariantLow128]);
-    expect(cache.hasVariant('h1', cacheVariantOrig), isFalse);
+    expect(cache.stats.trackCount, 1);
+    expect(cache.stats.entryCount, 2);
+    expect(cache.stats.origCount, 1);
+    expect(cache.stats.lowCount, 1);
+    expect(
+      cache.availableVariants('h1').toSet(),
+      {cacheVariantLow128, cacheVariantOrig},
+    );
     expect(tunnel.paths, everyElement('/stream/h1'));
-    expect(tunnel.ranges.length, 1);
-    for (final headers in tunnel.requestHeaders) {
-      expect(headers['x-stream-quality'], 'low');
+    // 先 low（保底）后 orig（后台升档）
+    expect(tunnel.requestHeaders.first['x-stream-quality'], 'low');
+    expect(tunnel.requestHeaders.first['x-stream-mode'], 'relay');
+    expect(tunnel.requestHeaders.first['priority'], 'background');
+    expect(tunnel.requestHeaders.first['flow-window'], '65536');
+    expect(
+      tunnel.requestHeaders
+          .where((h) => h['x-stream-quality'] == 'low')
+          .length,
+      1,
+    );
+    final origHeaders = tunnel.requestHeaders
+        .where((h) => h['x-stream-quality'] == 'orig')
+        .toList();
+    expect(origHeaders, isNotEmpty);
+    for (final headers in origHeaders) {
       expect(headers['x-stream-mode'], 'relay');
-      expect(headers['priority'], 'background');
-      expect(headers['flow-window'], '65536');
+      expect(headers.containsKey('flow-window'), isFalse);
     }
-    final stored = File('${tmp.path}/audio_cache/files/歌手 - 重曲 (128K).mp3');
-    expect(await stored.exists(), isTrue);
-    expect(await stored.length(), data.length);
+    final storedLow =
+        File('${tmp.path}/audio_cache/files/歌手 - 重曲 (128K).mp3');
+    final storedOrig = File('${tmp.path}/audio_cache/files/歌手 - 重曲.flac');
+    expect(await storedLow.exists(), isTrue);
+    expect(await storedLow.length(), lowData.length);
+    expect(await storedOrig.exists(), isTrue);
+    expect(await storedOrig.length(), origData.length);
     expect(await File('${tmp.path}/audio_cache/files/h1.low.part').exists(),
         isFalse);
-    expect(cache.stats.usedBytes, data.length);
-    expect(cache.cachedPath('h1'), isNull);
-    expect(cache.cachedPath('h1', variant: cacheVariantLow128),
-        stored.path);
+    expect(cache.stats.usedBytes, lowData.length + origData.length);
+    expect(cache.cachedPath('h1'), storedOrig.path);
+    expect(
+      cache.cachedPath('h1', variant: cacheVariantLow128),
+      storedLow.path,
+    );
     final saved = jsonDecode(
       await File('${tmp.path}/audio_cache/index.json').readAsString(),
     ) as Map<String, dynamic>;
-    final entry = (saved['entries'] as Map)['h1@low128'] as Map;
-    expect(entry['variant'], 'low128');
-    expect(entry['ext'], 'mp3');
+    expect(saved['version'], 3);
+    expect(
+      saved['low_max_bytes'],
+      lowVariantLimitBytesFor(defaultCacheLimitBytes),
+    );
+    final entries = saved['entries'] as Map;
+    expect((entries['h1'] as Map)['variant'], 'orig');
+    expect((entries['h1@low128'] as Map)['variant'], 'low128');
+    expect((entries['h1@low128'] as Map)['ext'], 'mp3');
+    expect((entries['h1@low128'] as Map)['last_used_at'], now);
+    expect((entries['h1'] as Map)['last_used_at'], now);
     await cache.clear();
     cache.dispose();
   });
 
-  test('强制 low：直连路径不携带 relay 模式头', () async {
+  test('强制 low：直连路径先低后高双缓存且不携带 relay 模式头', () async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
     addTearDown(() async {
@@ -611,18 +646,19 @@ void main() {
     });
     final cache = IoAudioCache(directory: tmp);
     await cache.ensureInitialized();
-    final data = List<int>.filled(150000, 5);
+    final lowData = List<int>.filled(80000, 5);
+    final origData = List<int>.filled(150000, 6);
     final tunnel = _FakeTunnel(
-      data,
-      variant: 'low',
-      contentType: 'audio/mpeg',
+      origData,
+      lowData: lowData,
+      contentType: 'audio/flac',
     );
     const track = Track(
       id: 'f1',
       title: '重曲',
       artist: '歌手',
       ext: 'flac',
-      size: 9000000,
+      size: 150000,
       duration: 200,
     );
     final policy = StreamPolicy(
@@ -631,19 +667,29 @@ void main() {
       forceLow: true,
     );
     cache.recordPlayback(track, () async => tunnel, policy: policy);
-    await _waitFor(() => cache.hasVariant('f1', cacheVariantLow128));
-    expect(tunnel.requestHeaders, isNotEmpty);
+    await _waitFor(() =>
+        cache.hasVariant('f1', cacheVariantLow128) &&
+        cache.hasVariant('f1', cacheVariantOrig));
+    final lowHeaders = tunnel.requestHeaders
+        .where((h) => h['x-stream-quality'] == 'low')
+        .toList();
+    expect(lowHeaders, isNotEmpty);
+    for (final headers in lowHeaders) {
+      expect(headers['priority'], 'background');
+      expect(headers['flow-window'], '65536');
+    }
     for (final headers in tunnel.requestHeaders) {
-      expect(headers['x-stream-quality'], 'low');
       expect(headers.containsKey('x-stream-mode'), isFalse);
     }
     expect(await File('${tmp.path}/audio_cache/files/歌手 - 重曲 (128K).mp3')
         .exists(), isTrue);
+    expect(await File('${tmp.path}/audio_cache/files/歌手 - 重曲.flac').exists(),
+        isTrue);
     await cache.clear();
     cache.dispose();
   });
 
-  test('中继省流：Agent 尚未支持转码时不回填原文件', () async {
+  test('中继省流：Agent 尚未支持转码时只缓存原文件', () async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
     addTearDown(() async {
@@ -659,7 +705,7 @@ void main() {
       title: '重曲',
       artist: '歌手',
       ext: 'flac',
-      size: 30000000,
+      size: 100,
       duration: 240,
     );
     final policy = StreamPolicy(
@@ -667,15 +713,406 @@ void main() {
       transcodeSupported: false,
     );
     cache.recordPlayback(track, () async => tunnel, policy: policy);
-    await Future<void>.delayed(const Duration(milliseconds: 300));
-    expect(cache.stats.entryCount, 0);
-    expect(tunnel.ranges, isEmpty);
-    expect(tunnel.requestHeaders, isEmpty);
+    await _waitFor(() => cache.hasVariant('n1', cacheVariantOrig));
+    expect(cache.stats.entryCount, 1);
+    expect(cache.hasVariant('n1', cacheVariantLow128), isFalse);
+    expect(tunnel.ranges.length, 1);
+    expect(tunnel.requestHeaders.length, 1);
+    expect(tunnel.requestHeaders.single['x-stream-quality'], 'orig');
+    expect(tunnel.requestHeaders.single['x-stream-mode'], 'relay');
     await cache.clear();
     cache.dispose();
   });
 
-  test('中继省流：对端回退原文件时放弃 low 变体缓存', () async {
+  test('中继省流：对端回退原文件时放弃 low 变体但保留原文件缓存', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final cache = IoAudioCache(directory: tmp);
+    await cache.ensureInitialized();
+    final data = List<int>.filled(120000, 9);
+    final tunnel = _FakeTunnel(
+      data,
+      variant: 'orig',
+      contentType: 'audio/flac',
+    );
+    const track = Track(
+      id: 'h2',
+      title: '重曲',
+      artist: '歌手',
+      ext: 'flac',
+      size: 120000,
+      duration: 240,
+    );
+    final policy = StreamPolicy(
+      route: StreamRoute.relay,
+      transcodeSupported: true,
+    );
+    cache.recordPlayback(track, () async => tunnel, policy: policy);
+    await _waitFor(() => cache.hasVariant('h2', cacheVariantOrig));
+    expect(cache.stats.entryCount, 1);
+    expect(cache.hasVariant('h2', cacheVariantLow128), isFalse);
+    expect(tunnel.requestHeaders.length, 2);
+    expect(tunnel.requestHeaders.first['x-stream-quality'], 'low');
+    expect(tunnel.requestHeaders.last['x-stream-quality'], 'orig');
+    expect(await File('${tmp.path}/audio_cache/files/h2.low.part').exists(),
+        isFalse);
+    await cache.clear();
+    cache.dispose();
+  });
+
+  test('低码率独立配额：min(5GB, max(1GB, 10%×总上限)) 且不超过总上限', () {
+    const gb = 1024 * 1024 * 1024;
+    expect(lowVariantLimitBytesFor(50 * gb), 5 * gb);
+    expect(lowVariantLimitBytesFor(20 * gb), 2 * gb);
+    expect(lowVariantLimitBytesFor(10 * gb), 1 * gb);
+    expect(lowVariantLimitBytesFor(1 * gb), 1 * gb);
+    expect(lowVariantLimitBytesFor(512 * 1024 * 1024), 512 * 1024 * 1024);
+    expect(lowVariantLimitBytesFor(0), 0);
+  });
+
+  test('淘汰顺序：跨曲目同样先淘汰高码率，低码率独立配额只淘汰 low', () {
+    final entries = <String, CacheEntryInfo>{
+      'a@low128': const CacheEntryInfo(
+        file: 'a.mp3',
+        size: 10,
+        ext: 'mp3',
+        createdAt: 1,
+        variant: cacheVariantLow128,
+      ),
+      'b': const CacheEntryInfo(
+        file: 'b.flac',
+        size: 100,
+        ext: 'flac',
+        createdAt: 99,
+      ),
+    };
+    final stats = <String, TrackPlayStat>{
+      'a': TrackPlayStat(playCount: 1, lastPlayedAt: 10),
+      'b': TrackPlayStat(playCount: 1, lastPlayedAt: 10),
+    };
+    // 播放统计相同：先淘汰高码率（即使缓存时间更新）
+    expect(computeEvictionOrder(entries, stats), ['b', 'a@low128']);
+    // 低码率独立配额淘汰只包含 low 变体
+    expect(computeLowEvictionOrder(entries, stats), ['a@low128']);
+    expect(
+      computeLowEvictionOrder(entries, stats, protect: {'a@low128'}),
+      isEmpty,
+    );
+  });
+
+  test('低码率 TTL 清理：仅清理同曲已有原文件且超期未命中的 low', () {
+    const day = 24 * 60 * 60 * 1000;
+    const now = 100 * day;
+    const old = now - lowVariantTtlMs - 1;
+    final entries = <String, CacheEntryInfo>{
+      't1': const CacheEntryInfo(
+        file: 't1.flac',
+        size: 100,
+        ext: 'flac',
+        createdAt: old,
+      ),
+      't1@low128': const CacheEntryInfo(
+        file: 't1 (128K).mp3',
+        size: 20,
+        ext: 'mp3',
+        createdAt: old,
+        variant: cacheVariantLow128,
+        lastUsedAt: old,
+      ),
+      't2@low128': const CacheEntryInfo(
+        file: 't2 (128K).mp3',
+        size: 20,
+        ext: 'mp3',
+        createdAt: old,
+        variant: cacheVariantLow128,
+        lastUsedAt: old,
+      ),
+      't3': const CacheEntryInfo(
+        file: 't3.flac',
+        size: 100,
+        ext: 'flac',
+        createdAt: old,
+      ),
+      't3@low128': CacheEntryInfo(
+        file: 't3 (128K).mp3',
+        size: 20,
+        ext: 'mp3',
+        createdAt: old,
+        variant: cacheVariantLow128,
+        lastUsedAt: now - 1000,
+      ),
+    };
+    expect(computeLowTtlCleanup(entries, nowMs: now), ['t1@low128']);
+    expect(
+      computeLowTtlCleanup(entries, nowMs: now, protect: {'t1@low128'}),
+      isEmpty,
+    );
+    // lastUsedAt 缺失时回退 createdAt
+    final legacy = <String, CacheEntryInfo>{
+      'x': const CacheEntryInfo(
+        file: 'x.flac',
+        size: 1,
+        ext: 'flac',
+        createdAt: 1,
+      ),
+      'x@low128': const CacheEntryInfo(
+        file: 'x.mp3',
+        size: 1,
+        ext: 'mp3',
+        createdAt: old,
+        variant: cacheVariantLow128,
+      ),
+    };
+    expect(computeLowTtlCleanup(legacy, nowMs: now), ['x@low128']);
+  });
+
+  test('低码率配额独立执行：超限只淘汰 low，不删高码率原文件', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final filesDir = Directory('${tmp.path}/audio_cache/files');
+    await filesDir.create(recursive: true);
+    const now = 1700000000000;
+    await File('${filesDir.path}/a.flac').writeAsBytes(List<int>.filled(200, 1));
+    await File('${filesDir.path}/a (128K).mp3')
+        .writeAsBytes(List<int>.filled(200, 2));
+    await File('${filesDir.path}/b (128K).mp3')
+        .writeAsBytes(List<int>.filled(200, 3));
+    final index = <String, dynamic>{
+      'version': 3,
+      'entries': {
+        't1': {
+          'file': 'a.flac',
+          'size': 200,
+          'ext': 'flac',
+          'created_at': now,
+          'variant': 'orig',
+          'last_used_at': now,
+        },
+        't1@low128': {
+          'file': 'a (128K).mp3',
+          'size': 200,
+          'ext': 'mp3',
+          'created_at': now,
+          'variant': 'low128',
+          'last_used_at': now,
+        },
+        't2@low128': {
+          'file': 'b (128K).mp3',
+          'size': 200,
+          'ext': 'mp3',
+          'created_at': now,
+          'variant': 'low128',
+          'last_used_at': now,
+        },
+      },
+      'stats': {
+        't1': {'play_count': 1, 'last_played_at': 100},
+        't2': {'play_count': 2, 'last_played_at': 200},
+      },
+    };
+    await File('${tmp.path}/audio_cache/index.json')
+        .writeAsString(jsonEncode(index));
+
+    // 总上限 1000 字节（不超），low 独立配额 300 字节（low 共 400 超限）
+    final cache = IoAudioCache(
+      directory: tmp,
+      initialLimitBytes: 1000,
+      nowMs: () => now,
+      lowLimitResolver: (_) => 300,
+    );
+    await cache.ensureInitialized();
+
+    expect(cache.hasVariant('t1', cacheVariantOrig), isTrue);
+    expect(cache.hasVariant('t1', cacheVariantLow128), isFalse);
+    expect(cache.hasVariant('t2', cacheVariantLow128), isTrue);
+    expect(cache.stats.usedBytes, 400);
+    expect(cache.stats.lowBytes, 200);
+    expect(cache.stats.lowLimitBytes, 300);
+    expect(cache.stats.trackCount, 2);
+    expect(cache.stats.origCount, 1);
+    expect(cache.stats.lowCount, 1);
+    expect(await File('${filesDir.path}/a.flac').exists(), isTrue);
+    expect(await File('${filesDir.path}/a (128K).mp3').exists(), isFalse);
+    final saved = jsonDecode(
+      await File('${tmp.path}/audio_cache/index.json').readAsString(),
+    ) as Map<String, dynamic>;
+    expect(saved['version'], 3);
+    expect(saved['low_max_bytes'], 300);
+    cache.dispose();
+  });
+
+  test('低码率 TTL 清理：启动/命中超期未用的 low 被删除，仅 low 的曲目保留', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final filesDir = Directory('${tmp.path}/audio_cache/files');
+    await filesDir.create(recursive: true);
+    const day = 24 * 60 * 60 * 1000;
+    const now = 1700000000000;
+    final old = now - lowVariantTtlMs - day;
+    Future<void> write(String name, int len) =>
+        File('${filesDir.path}/$name').writeAsBytes(List<int>.filled(len, 1));
+    await write('t1.flac', 100);
+    await write('t1 (128K).mp3', 50);
+    await write('t2 (128K).mp3', 50);
+    await write('t3.flac', 100);
+    await write('t3 (128K).mp3', 50);
+    await write('t4.flac', 100);
+    await write('t4 (128K).mp3', 50);
+    final index = <String, dynamic>{
+      'version': 3,
+      'entries': {
+        't1': {
+          'file': 't1.flac',
+          'size': 100,
+          'ext': 'flac',
+          'created_at': old,
+          'variant': 'orig',
+        },
+        't1@low128': {
+          'file': 't1 (128K).mp3',
+          'size': 50,
+          'ext': 'mp3',
+          'created_at': old,
+          'variant': 'low128',
+          'last_used_at': old,
+        },
+        't2@low128': {
+          'file': 't2 (128K).mp3',
+          'size': 50,
+          'ext': 'mp3',
+          'created_at': old,
+          'variant': 'low128',
+          'last_used_at': old,
+        },
+        't3': {
+          'file': 't3.flac',
+          'size': 100,
+          'ext': 'flac',
+          'created_at': old,
+          'variant': 'orig',
+        },
+        't3@low128': {
+          'file': 't3 (128K).mp3',
+          'size': 50,
+          'ext': 'mp3',
+          'created_at': old,
+          'variant': 'low128',
+          'last_used_at': now - 1000,
+        },
+        't4': {
+          'file': 't4.flac',
+          'size': 100,
+          'ext': 'flac',
+          'created_at': old,
+          'variant': 'orig',
+        },
+        't4@low128': {
+          'file': 't4 (128K).mp3',
+          'size': 50,
+          'ext': 'mp3',
+          'created_at': old,
+          'variant': 'low128',
+          'last_used_at': old,
+        },
+      },
+      'stats': <String, dynamic>{},
+    };
+    await File('${tmp.path}/audio_cache/index.json')
+        .writeAsString(jsonEncode(index));
+
+    final cache = IoAudioCache(directory: tmp, nowMs: () => now);
+    cache.setNowPlaying('t4');
+    await cache.ensureInitialized();
+
+    expect(cache.hasVariant('t1', cacheVariantOrig), isTrue);
+    expect(cache.hasVariant('t1', cacheVariantLow128), isFalse);
+    expect(cache.hasVariant('t2', cacheVariantLow128), isTrue);
+    expect(cache.hasVariant('t3', cacheVariantLow128), isTrue);
+    expect(cache.hasVariant('t4', cacheVariantLow128), isTrue);
+    expect(cache.stats.trackCount, 4);
+    expect(cache.stats.origCount, 3);
+    expect(cache.stats.lowCount, 3);
+    expect(await File('${filesDir.path}/t1 (128K).mp3').exists(), isFalse);
+    cache.dispose();
+  });
+
+  test('预取下一首：先低后高双缓存、预取请求头与不写播放统计', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final cache = IoAudioCache(directory: tmp);
+    await cache.ensureInitialized();
+    final lowData = List<int>.filled(100000, 4);
+    final origData = List<int>.filled(200000, 8);
+    final tunnel = _FakeTunnel(
+      origData,
+      lowData: lowData,
+      contentType: 'audio/flac',
+    );
+    const track = Track(
+      id: 'n1',
+      title: '下一首',
+      artist: '歌手',
+      ext: 'flac',
+      size: 200000,
+      duration: 240,
+    );
+    final policy = StreamPolicy(
+      route: StreamRoute.relay,
+      transcodeSupported: true,
+    );
+    await cache.prefetchUpcoming([track], () async => tunnel, policy: policy);
+    await _waitFor(() =>
+        cache.hasVariant('n1', cacheVariantLow128) &&
+        cache.hasVariant('n1', cacheVariantOrig));
+
+    expect(tunnel.requestHeaders.first['x-stream-quality'], 'low');
+    expect(tunnel.ranges.first, 'bytes=0-262143');
+    for (final headers in tunnel.requestHeaders) {
+      expect(headers['x-stream-mode'], 'relay');
+      expect(headers['priority'], 'background');
+      if (headers['x-stream-quality'] == 'low') {
+        expect(headers['flow-window'], '65536');
+      } else {
+        expect(headers['x-stream-quality'], 'orig');
+        expect(headers.containsKey('flow-window'), isFalse);
+      }
+    }
+    expect(cache.stats.trackCount, 1);
+    expect(cache.stats.entryCount, 2);
+    // 预取不写播放统计
+    final saved = jsonDecode(
+      await File('${tmp.path}/audio_cache/index.json').readAsString(),
+    ) as Map<String, dynamic>;
+    expect((saved['stats'] as Map).containsKey('n1'), isFalse);
+    // 已缓存的曲目再次预取不会重复下载
+    final requestsBefore = tunnel.requestHeaders.length;
+    await cache.prefetchUpcoming([track], () async => tunnel, policy: policy);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(tunnel.requestHeaders.length, requestsBefore);
+    cache.dispose();
+  });
+
+  test('预取下一首：clearPrefetch 取消排队与进行中的预取', () async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
     addTearDown(() async {
@@ -686,30 +1123,131 @@ void main() {
     final cache = IoAudioCache(directory: tmp);
     await cache.ensureInitialized();
     final tunnel = _FakeTunnel(
-      List<int>.filled(120000, 9),
-      variant: 'orig',
+      List<int>.filled(1200000, 1),
+      lowData: List<int>.filled(1200000, 2),
       contentType: 'audio/flac',
+      requestDelay: const Duration(milliseconds: 100),
     );
     const track = Track(
-      id: 'h2',
-      title: '重曲',
+      id: 'c1',
+      title: '取消',
       artist: '歌手',
       ext: 'flac',
-      size: 30000000,
+      size: 1200000,
       duration: 240,
     );
     final policy = StreamPolicy(
       route: StreamRoute.relay,
       transcodeSupported: true,
     );
-    cache.recordPlayback(track, () async => tunnel, policy: policy);
+    await cache.prefetchUpcoming([track], () async => tunnel, policy: policy);
+    await _waitFor(() => tunnel.requestHeaders.isNotEmpty);
+    cache.clearPrefetch();
     await Future<void>.delayed(const Duration(milliseconds: 300));
     expect(cache.stats.entryCount, 0);
-    expect(cache.hasVariant('h2', cacheVariantLow128), isFalse);
     expect(tunnel.requestHeaders.length, 1);
-    expect(await File('${tmp.path}/audio_cache/files/h2.low.part').exists(),
-        isFalse);
-    await cache.clear();
+    final filesDir = Directory('${tmp.path}/audio_cache/files');
+    final leftovers = (await filesDir.list().toList())
+        .whereType<File>()
+        .where((f) => f.path.endsWith('.part'))
+        .toList();
+    expect(leftovers, isEmpty);
+    cache.dispose();
+  });
+
+  test('预取下一首：切歌时保留成为当前播放曲目的预取任务并替换旧下一首', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final cache = IoAudioCache(directory: tmp);
+    await cache.ensureInitialized();
+    final tunnel = _FakeTunnel(
+      List<int>.filled(1000, 1),
+      lowData: List<int>.filled(1000, 2),
+      contentType: 'audio/flac',
+      requestDelay: const Duration(milliseconds: 20),
+    );
+    const trackA = Track(
+      id: 'a',
+      title: '甲',
+      artist: '歌手',
+      ext: 'flac',
+      size: 1000,
+      duration: 240,
+    );
+    const trackB = Track(
+      id: 'b',
+      title: '乙',
+      artist: '歌手',
+      ext: 'flac',
+      size: 1000,
+      duration: 240,
+    );
+    final policy = StreamPolicy(
+      route: StreamRoute.relay,
+      transcodeSupported: true,
+    );
+    await cache.prefetchUpcoming([trackA], () async => tunnel, policy: policy);
+    await _waitFor(() => tunnel.requestHeaders.isNotEmpty);
+    // 用户切到 A（A 成为当前曲目），下一首变为 B
+    cache.setNowPlaying('a');
+    await cache.prefetchUpcoming([trackB], () async => tunnel, policy: policy);
+    await _waitFor(() =>
+        cache.hasVariant('a', cacheVariantLow128) &&
+        cache.hasVariant('a', cacheVariantOrig) &&
+        cache.hasVariant('b', cacheVariantLow128) &&
+        cache.hasVariant('b', cacheVariantOrig));
+    expect(cache.stats.trackCount, 2);
+    expect(cache.stats.entryCount, 4);
+    cache.dispose();
+  });
+
+  test('预取下一首：缓存占用达到 95% 时跳过预取', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final filesDir = Directory('${tmp.path}/audio_cache/files');
+    await filesDir.create(recursive: true);
+    await File('${filesDir.path}/old.mp3')
+        .writeAsBytes(List<int>.filled(96, 1));
+    final index = <String, dynamic>{
+      'version': 3,
+      'entries': {
+        'old': {
+          'file': 'old.mp3',
+          'size': 96,
+          'ext': 'mp3',
+          'created_at': 1,
+          'variant': 'orig',
+        },
+      },
+      'stats': <String, dynamic>{},
+    };
+    await File('${tmp.path}/audio_cache/index.json')
+        .writeAsString(jsonEncode(index));
+    final cache = IoAudioCache(directory: tmp, initialLimitBytes: 100);
+    await cache.ensureInitialized();
+    final tunnel = _FakeTunnel(List<int>.filled(20, 3));
+    const track = Track(
+      id: 'skip',
+      title: '跳',
+      artist: '歌手',
+      ext: 'mp3',
+      size: 20,
+      duration: 200,
+    );
+    await cache.prefetchUpcoming([track], () async => tunnel);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(tunnel.requestHeaders, isEmpty);
+    expect(cache.hasVariant('skip', cacheVariantOrig), isFalse);
     cache.dispose();
   });
 }
@@ -728,22 +1266,29 @@ Future<void> _waitFor(
 }
 
 /// 测试用假隧道：按 Range 返回 206 分片，可模拟截断/不支持 Range/缺长度。
+///
+/// 传入 [lowData] 时按请求头 `x-stream-quality: low` 区分低码率与原文件响应，
+/// 否则所有请求返回同一份 [data]。
 class _FakeTunnel extends TunnelClient {
   _FakeTunnel(
     this.data, {
+    this.lowData,
     this.ignoreRange = false,
     this.omitLength = false,
     this.truncateTo,
     this.variant,
     this.contentType,
+    this.requestDelay = Duration.zero,
   });
 
   final List<int> data;
+  final List<int>? lowData;
   final bool ignoreRange;
   final bool omitLength;
   final int? truncateTo;
   final String? variant;
   final String? contentType;
+  final Duration requestDelay;
   final List<String> ranges = <String>[];
   final List<String> paths = <String>[];
   final List<Map<String, String>> requestHeaders = <Map<String, String>>[];
@@ -759,16 +1304,30 @@ class _FakeTunnel extends TunnelClient {
     Map<String, String>? headers,
     Uint8List? body,
   }) async {
+    paths.add(path);
+    requestHeaders.add(<String, String>{...?headers});
+    if (requestDelay > Duration.zero) {
+      await Future<void>.delayed(requestDelay);
+    }
+    final wantsLow = lowData != null && headers?['x-stream-quality'] == 'low';
+    final payload = wantsLow ? lowData! : data;
+    final responseVariant = lowData != null
+        ? (wantsLow ? 'low' : 'orig')
+        : variant;
+    final responseContentType =
+        lowData != null ? (wantsLow ? 'audio/mpeg' : contentType) : contentType;
     final state = TunnelStreamState(_nextId++);
-    final total = data.length;
+    final total = payload.length;
     var status = 200;
     var sliceStart = 0;
     var sliceEnd = total - 1;
     final responseHeaders = <String, String>{};
-    paths.add(path);
-    requestHeaders.add(<String, String>{...?headers});
-    if (variant != null) responseHeaders['x-stream-variant'] = variant!;
-    if (contentType != null) responseHeaders['content-type'] = contentType!;
+    if (responseVariant != null) {
+      responseHeaders['x-stream-variant'] = responseVariant;
+    }
+    if (responseContentType != null) {
+      responseHeaders['content-type'] = responseContentType;
+    }
     final range = headers?['range'];
     if (!ignoreRange && range != null && range.startsWith('bytes=')) {
       ranges.add(range);
@@ -795,14 +1354,14 @@ class _FakeTunnel extends TunnelClient {
     state.head.complete(response);
     unawaited(() async {
       if (status == 200 || status == 206) {
-        final payload = data.sublist(sliceStart, sliceEnd + 1);
-        final limit = truncateTo != null && truncateTo! < payload.length
+        final slice = payload.sublist(sliceStart, sliceEnd + 1);
+        final limit = truncateTo != null && truncateTo! < slice.length
             ? truncateTo!
-            : payload.length;
+            : slice.length;
         for (var i = 0; i < limit; i += 16384) {
           if (state.controller.isClosed) return;
           final end = i + 16384 < limit ? i + 16384 : limit;
-          state.controller.add(Uint8List.fromList(payload.sublist(i, end)));
+          state.controller.add(Uint8List.fromList(slice.sublist(i, end)));
         }
       }
       if (!state.controller.isClosed) await state.controller.close();

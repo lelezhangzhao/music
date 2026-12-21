@@ -8,6 +8,7 @@ import '../models/models.dart';
 import '../models/track_filter.dart';
 import '../services/app_controller.dart';
 import '../services/connection_manager.dart';
+import '../services/daily_prefetch.dart';
 import '../services/notification_permission.dart';
 import '../services/p2p_connection.dart';
 import '../services/play_queue.dart';
@@ -473,6 +474,8 @@ class _HomePageState extends State<HomePage>
     final player = widget.controller.player;
     final api = widget.controller.api;
     if (player == null || api == null) return;
+    // 每日推荐队列的下一首预取依赖其来源标识，首页随机同步不改写它。
+    if (dailyQueueDateOf(player.queueSource) != null) return;
     if (player.mode != PlaybackMode.shuffle) return;
     if (!_isHomeRouteCurrent) return;
     // 还没有任何播放内容时不预选曲目，等用户点歌或起播后再同步队列。

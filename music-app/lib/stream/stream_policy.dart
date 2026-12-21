@@ -132,7 +132,11 @@ class StreamPolicy extends ChangeNotifier {
   }
 
   /// 针对单曲计算的播放质量档位。
-  StreamQuality qualityFor(Track track) {
+  ///
+  /// [origCached] 为 true 且未强制省流时，说明原文件已在本地缓存：直接请求
+  /// 本地 orig 变体（曲目边界自然升档，无需播放中途切源）。
+  StreamQuality qualityFor(Track track, {bool origCached = false}) {
+    if (!_forceLow && origCached) return StreamQuality.orig;
     if (!trackNeedsLow(track)) return StreamQuality.orig;
     if (!shouldPrepareLow(track)) return StreamQuality.auto;
     if (!_transcodeSupported) return StreamQuality.auto;
