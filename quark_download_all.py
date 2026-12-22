@@ -611,7 +611,9 @@ def load_excel_links():
 
 _excel_del_lock = threading.Lock()
 _excel_del_pending = set()
+_excel_del_since = [0.0]
 _EXCEL_DEL_THRESHOLD = 10
+_EXCEL_DEL_MAX_WAIT = 30.0
 
 
 def delete_excel_rows(ids):
@@ -629,25 +631,30 @@ def delete_excel_rows(ids):
         log("从 Excel 删除失效记录失败(%d条): %s" % (len(ids), e))
         with _excel_del_lock:
             _excel_del_pending.update(ids)
+            _excel_del_since[0] = time.time()
         return 0
 
 
 def flush_excel_deletes(force=False):
-    """批量把失效记录从 Excel 删除；force=False 时仅在达到阈值后写盘。"""
+    """批量把失效记录从 Excel 删除；未达阈值时最多等待 _EXCEL_DEL_MAX_WAIT 秒。"""
     with _excel_del_lock:
         if not _excel_del_pending:
             return 0
         if not force and len(_excel_del_pending) < _EXCEL_DEL_THRESHOLD:
-            return 0
+            if time.time() - _excel_del_since[0] < _EXCEL_DEL_MAX_WAIT:
+                return 0
         ids = sorted(_excel_del_pending)
         _excel_del_pending.clear()
+        _excel_del_since[0] = 0.0
     return delete_excel_rows(ids)
 
 
 def queue_excel_delete(rid):
-    """记入失效(gone)待清理队列，累计到阈值时立即从 Excel 删除。"""
+    """记入失效(gone)待清理队列，累计到阈值或等待超时后从 Excel 删除。"""
     with _excel_del_lock:
         _excel_del_pending.add(str(rid))
+        if not _excel_del_since[0]:
+            _excel_del_since[0] = time.time()
     flush_excel_deletes()
 
 
