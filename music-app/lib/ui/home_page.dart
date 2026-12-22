@@ -59,6 +59,7 @@ class _HomePageState extends State<HomePage>
   String _lastPlayerKey = '';
   String _loadedSource = '';
   Map<String, dynamic> _loadedQuery = const <String, dynamic>{};
+  DateTime? _lastTracksLoadedAt;
   PlaybackMode? _lastPlayerMode;
   ModalRoute<dynamic>? _homeRoute;
   final ShuffleQueueLoader _shuffleQueueLoader = ShuffleQueueLoader();
@@ -70,6 +71,8 @@ class _HomePageState extends State<HomePage>
 
   static const int _pageSize = 60;
   static const double _scrollTopThreshold = 480;
+  /// 从后台回到前台时自动静默刷新曲库列表的最小间隔。
+  static const Duration _resumeRefreshInterval = Duration(seconds: 30);
   static bool _notificationChecked = false;
 
   @override
@@ -124,6 +127,8 @@ class _HomePageState extends State<HomePage>
   void didPopNext() {
     // 从歌词/每日推荐/播放记录等页面返回首页时，确保随机队列与当前列表对齐。
     _syncShuffleQueueWithList();
+    // 曲库可能在后台保活期间更新，返回首页时补一次静默刷新。
+    unawaited(_refreshOnResume());
   }
 
   @override
@@ -158,6 +163,8 @@ class _HomePageState extends State<HomePage>
       widget.controller.audioCache?.reloadLocation();
       // 回到前台时静默刷新 Poweramp 播放列表（5 分钟内节流，失败可见）
       unawaited(widget.controller.refreshPowerampPlaylistIfEnabled());
+      // 后台保活期间曲库可能已重建/更新，回到前台时静默刷新当前列表。
+      unawaited(_refreshOnResume());
       // 从「安装未知应用」授权页返回后，若已授权则自动继续热更新安装
       unawaited(widget.controller.update?.handleAppResumed());
     }
@@ -337,6 +344,7 @@ class _HomePageState extends State<HomePage>
         _loading = false;
         _loadingMore = false;
         _listError = null;
+        _lastTracksLoadedAt = DateTime.now();
       });
       if (reset) {
         WidgetsBinding.instance
@@ -364,6 +372,21 @@ class _HomePageState extends State<HomePage>
 
   Future<void> _reloadAfterTags() async {
     await Future.wait([_loadTracks(reset: true), _loadFacets()]);
+  }
+
+  /// 回到前台/返回首页时，若距上次加载已超过节流间隔，静默重载最新曲库。
+  ///
+  /// 只刷新仍停留在首屏的列表，避免打断用户已翻阅多页的浏览位置。
+  Future<void> _refreshOnResume() async {
+    if (!mounted || !_isHomeRouteCurrent) return;
+    if (_loading || _loadingMore || _selecting) return;
+    if (_tracks.length > _pageSize) return;
+    final last = _lastTracksLoadedAt;
+    if (last != null &&
+        DateTime.now().difference(last) < _resumeRefreshInterval) {
+      return;
+    }
+    await _reloadAfterTags();
   }
 
   void _onSearchChanged(String value) {
