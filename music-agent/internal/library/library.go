@@ -27,7 +27,7 @@ const schemaVersion = "3"
 
 // trackBuildVersion is bumped whenever buildTrack output changes so that the
 // next Scan rebuilds metadata from files without wiping the tracks table.
-const trackBuildVersion = "10"
+const trackBuildVersion = "11"
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tracks (
@@ -523,7 +523,7 @@ func (l *Library) Scan() (ScanResult, error) {
 
 	newFolders := map[string]folderInfo{}
 	for top := range neededTops {
-		if _, ok := folders[top]; ok {
+		if _, ok := folders[top]; ok && !forceRebuild {
 			continue
 		}
 		list := byTop[top]

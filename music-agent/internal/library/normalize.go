@@ -49,6 +49,9 @@ var (
 
 	normCmpStripRe = regexp.MustCompile("[\\s\\x{3000}'\"`.,·!?！？：:；;~\\-_()（）\\[\\]【】《》「」『』|丨｜/\\\\、+]+")
 
+	artistBracketRe = regexp.MustCompile(`[\(（\[【\{｛][^\)）\]】\}｝]{0,120}[\)）\]】\}｝]`)
+	artistDashSegRe = regexp.MustCompile(`\s*(?:—{1,3}|-{1,3}|\||｜)\s*`)
+
 	illegalFileCharRe = regexp.MustCompile("[\\\\/:*?\"<>|\\x00-\\x1f]")
 )
 
@@ -62,6 +65,8 @@ var junkHints = []string{
 // inside song titles (e.g. "车载音乐", "抖音神曲").
 var junkArtistHints = []string{
 	"抖音快手流行", "车载音乐", "抖音热歌", "快手热歌", "抖音神曲",
+	"收藏", "论坛", "舞曲网", "音乐网", "交流群", "试听", "加微信", "进群",
+	"分享", "qq群", "q群", "群号", "严禁商用", "谢谢合作",
 }
 
 var junkExact = map[string]bool{
@@ -273,7 +278,86 @@ func cleanTitle(t string) string {
 	t = mediaExtTailRe.ReplaceAllString(t, "")
 	t = emptyBracketRe.ReplaceAllString(t, " ")
 	t = normSpace(t)
-	return strings.Trim(t, " -|_")
+	t = strings.Trim(t, " -|_")
+	t = trimUnclosedBracketTail(t)
+	t = stripUnmatchedBrackets(t)
+	return normSpace(t)
+}
+
+func bracketDelta(r rune) int {
+	switch r {
+	case '(', '（', '[', '【', '《', '「', '『', '{', '｛', '〔', '〖':
+		return 1
+	case ')', '）', ']', '】', '》', '」', '』', '}', '｝', '〕', '〗':
+		return -1
+	}
+	return 0
+}
+
+// trimUnclosedBracketTail drops a dangling unbalanced bracket tail left by
+// truncated source names such as "Bongodondo (Rivedendo Bene Mix" or "歌名 (".
+func trimUnclosedBracketTail(s string) string {
+	var stack []int
+	for i, r := range s {
+		switch bracketDelta(r) {
+		case 1:
+			stack = append(stack, i)
+		case -1:
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		}
+	}
+	if len(stack) == 0 {
+		return s
+	}
+	out := strings.TrimSpace(s[:stack[0]])
+	out = strings.TrimRight(out, " -|_–—:：,，、&/")
+	return strings.TrimSpace(out)
+}
+
+// stripUnmatchedBrackets removes stray closing brackets (e.g. "许秋怡）") and
+// leftover opening brackets so they do not leak into metadata.
+func stripUnmatchedBrackets(s string) string {
+	for pass := 0; pass < 3; pass++ {
+		runes := []rune(s)
+		drop := make([]bool, len(runes))
+		var stack []int
+		for i, r := range runes {
+			switch bracketDelta(r) {
+			case 1:
+				stack = append(stack, i)
+			case -1:
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				} else {
+					drop[i] = true
+				}
+			}
+		}
+		for _, i := range stack {
+			drop[i] = true
+		}
+		changed := false
+		for _, d := range drop {
+			if d {
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			return s
+		}
+		var b strings.Builder
+		b.Grow(len(s))
+		for i, r := range runes {
+			if !drop[i] {
+				b.WriteRune(r)
+			}
+		}
+		s = b.String()
+	}
+	return strings.TrimSpace(s)
 }
 
 func artistTokens(a string) []string {
@@ -312,6 +396,48 @@ func collapseRepeatedArtist(a string) string {
 	return a
 }
 
+// stripArtistJunkBrackets removes bracketed watermark fragments such as
+// "张杰【熊猫无损音乐www.xmwav.com】" or "群星【小雨收藏】" while keeping
+// meaningful brackets like "(Live)" or "[专辑]".
+func stripArtistJunkBrackets(a string) string {
+	return artistBracketRe.ReplaceAllStringFunc(a, func(m string) string {
+		if hasArtistJunk(m) || urlRe.MatchString(m) {
+			return " "
+		}
+		return m
+	})
+}
+
+// stripJunkArtistSegments drops dash/pipe separated junk fragments such as
+// "陈百强-百事高音乐论坛" or "曹芙嘉——迤逦歆秋收藏" without touching clean
+// multi-artist strings like "A-Lin" or "Vitamin THC & DJ Kuromi".
+func stripJunkArtistSegments(a string) string {
+	if !strings.ContainsAny(a, "-—|｜") {
+		return a
+	}
+	parts := artistDashSegRe.Split(a, -1)
+	if len(parts) <= 1 {
+		return a
+	}
+	kept := make([]string, 0, len(parts))
+	dropped := false
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if hasArtistJunk(p) || junkExact[strings.ToLower(p)] {
+			dropped = true
+			continue
+		}
+		kept = append(kept, p)
+	}
+	if !dropped {
+		return a
+	}
+	return strings.Join(kept, " - ")
+}
+
 func cleanArtist(a string, forExcel bool) string {
 	if a == "" {
 		return ""
@@ -319,6 +445,8 @@ func cleanArtist(a string, forExcel bool) string {
 	a = fixMojibake(a)
 	a = html.UnescapeString(a)
 	a = strings.ReplaceAll(a, `\'`, "'")
+	a = normSpace(a)
+	a = stripArtistJunkBrackets(a)
 	a = normSpace(a)
 	if strings.ContainsAny(a, "|｜") {
 		parts := regexp.MustCompile(`\s*[|｜]\s*`).Split(a, -1)
@@ -347,6 +475,7 @@ func cleanArtist(a string, forExcel bool) string {
 	for _, h := range []string{"音乐下载网站", "更多打包下载", "更多打包资源下载"} {
 		a = strings.ReplaceAll(a, h, "")
 	}
+	a = stripJunkArtistSegments(a)
 	a = strings.Trim(normSpace(a), " -|_")
 	a = strings.TrimSpace(collapseRepeatedArtist(a))
 	if a == "" {
@@ -355,6 +484,7 @@ func cleanArtist(a string, forExcel bool) string {
 	tokens := make([]string, 0, 4)
 	for _, tok := range artistTokens(a) {
 		tok = strings.Trim(tok, " -|_")
+		tok = strings.TrimSpace(stripUnmatchedBrackets(tok))
 		if tok == "" || junkExact[strings.ToLower(tok)] || hasArtistJunk(tok) {
 			continue
 		}
@@ -561,14 +691,21 @@ func isBadTitle(t string) bool {
 
 func splitSeparators(s string) [][2]string {
 	var pairs [][2]string
-	sep := ""
-	for _, cand := range []string{" - ", " – ", " — "} {
-		if strings.Contains(s, cand) {
-			sep = cand
-			break
+	depthAt := make([]int, len(s)+1)
+	depth := 0
+	for i, r := range s {
+		depthAt[i] = depth
+		if d := bracketDelta(r); d > 0 {
+			depth++
+		} else if d < 0 && depth > 0 {
+			depth--
 		}
 	}
-	if sep != "" {
+	topLevel := func(p int) bool { return p >= 0 && p < len(depthAt) && depthAt[p] == 0 }
+	for _, sep := range []string{" - ", " – ", " — "} {
+		if !strings.Contains(s, sep) {
+			continue
+		}
 		var pos []int
 		st := 0
 		for {
@@ -577,11 +714,17 @@ func splitSeparators(s string) [][2]string {
 				break
 			}
 			p := st + i
-			pos = append(pos, p)
 			st = p + len(sep)
+			if !topLevel(p) {
+				continue
+			}
+			pos = append(pos, p)
 			if len(pos) >= 5 {
 				break
 			}
+		}
+		if len(pos) == 0 {
+			continue
 		}
 		use := pos
 		if len(use) > 2 {
@@ -608,6 +751,9 @@ func splitSeparators(s string) [][2]string {
 			}
 			p := st + i
 			st = p + len(sep)
+			if !topLevel(p) {
+				continue
+			}
 			if sep == "-" {
 				if p > 0 && p < len(s)-1 {
 					pos = append(pos, p)
@@ -722,6 +868,16 @@ func cleanTagTitle(t, artistRaw, stemRef string) string {
 			for _, m := range matches[1:] {
 				if utf8.RuneCountInString(normCmp(m)) > utf8.RuneCountInString(normCmp(best)) {
 					best = m
+				}
+			}
+			if trackPrefixSpaceRe.MatchString(best) || trackPrefixThreeRe.MatchString(best) {
+				if stripped := stripTrackPrefix(best); stripped != "" && stripped != best {
+					for _, m := range matches {
+						if m == stripped {
+							best = stripped
+							break
+						}
+					}
 				}
 			}
 			return best

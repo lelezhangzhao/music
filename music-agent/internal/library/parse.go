@@ -1,10 +1,15 @@
 package library
 
 import (
+	"bytes"
+	"encoding/binary"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/dhowden/tag"
 )
@@ -73,20 +78,192 @@ func readAllTags(path string) embeddedTags {
 		return embeddedTags{}
 	}
 	defer f.Close()
+	var hdr [12]byte
+	if n, err := io.ReadFull(f, hdr[:]); err == nil && n == 12 && string(hdr[0:4]) == "RIFF" && string(hdr[8:12]) == "WAVE" {
+		return readWAVTags(f)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return embeddedTags{}
+	}
 	m, err := tag.ReadFrom(f)
 	if err != nil {
 		return embeddedTags{}
 	}
+	return tagsFromMetadata(m)
+}
+
+func tagsFromMetadata(m tag.Metadata) embeddedTags {
+	return normalizeEmbeddedTags(embeddedTags{
+		Title:       m.Title(),
+		Artist:      m.Artist(),
+		Album:       m.Album(),
+		AlbumArtist: m.AlbumArtist(),
+		Composer:    m.Composer(),
+		Genre:       m.Genre(),
+		Year:        m.Year(),
+	})
+}
+
+func normalizeEmbeddedTags(tg embeddedTags) embeddedTags {
+	tg.Title = trimTagValue(fixTagText(tg.Title))
+	tg.Artist = trimTagValue(fixTagText(tg.Artist))
+	tg.Album = cleanAlbum(fixTagText(tg.Album))
+	tg.AlbumArtist = trimTagValue(fixTagText(tg.AlbumArtist))
+	tg.Composer = trimTagValue(fixTagText(tg.Composer))
+	tg.Genre = cleanGenre(fixTagText(tg.Genre))
+	if tg.Year < 1900 || tg.Year > 2100 {
+		tg.Year = 0
+	}
+	return tg
+}
+
+func trimTagValue(s string) string {
+	if strings.ContainsRune(s, 0) {
+		s = strings.ReplaceAll(s, "\x00", "")
+	}
+	return strings.TrimSpace(s)
+}
+
+// dhowden/tag does not support WAV containers, so RIFF metadata must be read
+// directly: the optional "id3 " chunk holds a full ID3v2 tag (UTF-16 Chinese
+// works) while LIST/INFO holds fallback RIFF tags (legacy Chinese often turns
+// into "????" and is ignored).
+func readWAVTags(f *os.File) embeddedTags {
+	var id3Tags, infoTags embeddedTags
+	hasID3 := false
+chunks:
+	for {
+		var ch [8]byte
+		if _, err := io.ReadFull(f, ch[:]); err != nil {
+			break chunks
+		}
+		cid := string(ch[0:4])
+		size := int64(binary.LittleEndian.Uint32(ch[4:8]))
+		dataStart, err := f.Seek(0, io.SeekCurrent)
+		if err != nil || size < 0 {
+			break chunks
+		}
+		switch {
+		case (cid == "id3 " || cid == "ID3 ") && !hasID3 && size > 0 && size <= 8<<20:
+			buf := make([]byte, size)
+			if _, err := io.ReadFull(f, buf); err != nil {
+				break chunks
+			}
+			if m, err := tag.ReadFrom(bytes.NewReader(buf)); err == nil {
+				id3Tags = tagsFromMetadata(m)
+				hasID3 = true
+			}
+		case cid == "LIST" && size >= 4 && size <= 1<<20:
+			buf := make([]byte, size)
+			if _, err := io.ReadFull(f, buf); err != nil {
+				break chunks
+			}
+			if string(buf[:4]) == "INFO" {
+				infoTags = normalizeEmbeddedTags(parseWAVInfo(buf[4:]))
+			}
+		}
+		if _, err := f.Seek(dataStart+size+(size&1), io.SeekStart); err != nil {
+			break chunks
+		}
+	}
+	return mergeEmbeddedTags(id3Tags, infoTags)
+}
+
+func parseWAVInfo(b []byte) embeddedTags {
 	var out embeddedTags
-	out.Title = strings.TrimSpace(fixTagText(m.Title()))
-	out.Artist = strings.TrimSpace(fixTagText(m.Artist()))
-	out.Album = cleanAlbum(fixTagText(m.Album()))
-	out.AlbumArtist = strings.TrimSpace(fixTagText(m.AlbumArtist()))
-	out.Composer = strings.TrimSpace(fixTagText(m.Composer()))
-	out.Genre = cleanGenre(fixTagText(m.Genre()))
-	out.Year = m.Year()
-	if out.Year < 1900 || out.Year > 2100 {
-		out.Year = 0
+	for len(b) >= 8 {
+		id := string(b[0:4])
+		size := int(binary.LittleEndian.Uint32(b[4:8]))
+		if size < 0 || 8+size > len(b) {
+			break
+		}
+		raw := b[8 : 8+size]
+		b = b[8+size:]
+		if size%2 == 1 && len(b) > 0 {
+			b = b[1:]
+		}
+		if i := bytes.IndexByte(raw, 0); i >= 0 {
+			raw = raw[:i]
+		}
+		val := string(raw)
+		if !validWAVInfoValue(val) {
+			continue
+		}
+		switch id {
+		case "INAM":
+			out.Title = val
+		case "IART":
+			out.Artist = val
+		case "IPRD":
+			out.Album = val
+		case "IGNR":
+			out.Genre = val
+		case "ICRD":
+			out.Year = parseYearPrefix(val)
+		}
+	}
+	return out
+}
+
+func validWAVInfoValue(v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return false
+	}
+	if !utf8.ValidString(v) {
+		return true // legacy GBK bytes; fixed by fixMojibake later
+	}
+	if strings.ContainsRune(v, utf8.RuneError) {
+		return false
+	}
+	if strings.Count(v, "?") >= 2 {
+		return false // lossy "????" replacement of Chinese text
+	}
+	for _, r := range v {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseYearPrefix(s string) int {
+	n, digits := 0, 0
+	for _, r := range s {
+		if r < '0' || r > '9' || digits >= 4 {
+			break
+		}
+		n = n*10 + int(r-'0')
+		digits++
+	}
+	if digits == 4 && n >= 1900 && n <= 2100 {
+		return n
+	}
+	return 0
+}
+
+func mergeEmbeddedTags(primary, fallback embeddedTags) embeddedTags {
+	out := primary
+	if fallback.Title != "" && (out.Title == "" || (isBadTitle(out.Title) && !isBadTitle(fallback.Title))) {
+		out.Title = fallback.Title
+	}
+	if fallback.Artist != "" && (out.Artist == "" || (hasArtistJunk(out.Artist) && !hasArtistJunk(fallback.Artist))) {
+		out.Artist = fallback.Artist
+	}
+	if out.Album == "" {
+		out.Album = fallback.Album
+	}
+	if out.AlbumArtist == "" {
+		out.AlbumArtist = fallback.AlbumArtist
+	}
+	if out.Composer == "" {
+		out.Composer = fallback.Composer
+	}
+	if out.Genre == "" {
+		out.Genre = fallback.Genre
+	}
+	if out.Year == 0 {
+		out.Year = fallback.Year
 	}
 	return out
 }
