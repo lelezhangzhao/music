@@ -156,14 +156,14 @@ func TestFixTagText(t *testing.T) {
 
 func TestResolveTrackLangIgnoresSiteTags(t *testing.T) {
 	cases := []struct {
-		name       string
-		site       string
-		title      string
-		artist     string
-		category   string
-		lyricsSt   string
-		lyrics     string
-		want       string
+		name     string
+		site     string
+		title    string
+		artist   string
+		category string
+		lyricsSt string
+		lyrics   string
+		want     string
 	}{
 		{"site chinese but hangul title", "华语", "세븐틴", "SEVENTEEN", "华语", "", "", LangKorean},
 		{"site chinese but kana title", "华语", "シオン", "Islet", "华语", "", "", LangJapanese},
@@ -183,6 +183,40 @@ func TestResolveTrackLangIgnoresSiteTags(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			got := resolveTrackLang(c.site, c.title, c.artist, "", "", c.category, c.lyricsSt, c.lyrics)
+			if got != c.want {
+				t.Fatalf("resolveTrackLang=%q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestResolveTrackLangIgnoresAlbumAndPlaceholderNoise(t *testing.T) {
+	hangulLyrics := `[{"time_ms":0,"text":"사랑해요 그대여 내 곁에 있어줘"}]`
+	cases := []struct {
+		name                       string
+		site, title, artist, album string
+		category, lyricsSt, lyrics string
+		want                       string
+	}{
+		{"album huayu edition must not override hangul artist", "华语", "Born again&J style", "이준기", "跨年演唱会2013-2014 华语篇", "华语", "", "", LangKorean},
+		{"album hot huayu must not override hangul title", "华语", "단숨에", "普天堡电子乐团", "热门华语262", "无损专区", "", "", LangKorean},
+		{"album chinese must not turn english song chinese", "华语", "Hello", "Adele", "2007 Billboard100大HipHop R&B单曲 (上)", "欧美", "not_found", "", LangEnglish},
+		{"album chinese must not turn kpop english title chinese", "英语", "DNA", "BTS", "LOVE YOURSELF 承 'Her'", "欧美", "not_found", "", LangKorean},
+		{"album traditional char must not turn band song chinese", "英语", "Venus", "FTISLAND", "THE SINGLES COLLECTION (International盤)", "欧美", "not_found", "", LangKorean},
+		{"placeholder artist huayu qunxing keeps cantonese site", "粤语", "打工仔", "华语群星", "", "粤语", "", "", LangCantonese},
+		{"chinese version marker wins over hangul title", "韩语", "我依然很好（中文填词版）여전히 난 괜찮다(其他)", "戴凤鑫", "", "日韩", "not_found", "", LangChinese},
+		{"kpop chinese transliteration corrected by artist list", "华语", "如果", "金泰妍", "", "华语", "not_found", "", LangKorean},
+		{"kpop chinese title corrected by artist list", "华语", "少年呀", "BIGBANG", "", "华语", "not_found", "", LangKorean},
+		{"kpop hangul lyrics override metadata", "华语", "Oscar", "少女时代", "The Boys The 3rd Album", "华语", "ok", hangulLyrics, LangKorean},
+		{"mixed chinese korean collaboration stays chinese", "华语", "恨幸福来过(2018MAMA颁奖典礼)", "林俊杰 / 金钟国", "", "华语", "not_found", "", LangChinese},
+		{"chinese version title keeps chinese with kpop artist", "华语", "怦然心动 (国语)", "AOA", "", "华语", "", "", LangChinese},
+		{"kpop chinese sub-unit stays chinese", "华语", "你的世界 (Angel)", "EXO-M", "'MAMA' EXO-M The 1st Mini Album", "华语", "not_found", "", LangChinese},
+		{"english hint in compilation still applies", "英语", "ABC Song", "贝乐虎", "贝乐虎英文儿歌", "无损专区", "", "", LangEnglish},
+		{"ordinary chinese song unaffected", "华语", "十年", "陈奕迅", "黑·白·灰", "华语", "not_found", "", LangChinese},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := resolveTrackLang(c.site, c.title, c.artist, c.album, "", c.category, c.lyricsSt, c.lyrics)
 			if got != c.want {
 				t.Fatalf("resolveTrackLang=%q, want %q", got, c.want)
 			}
@@ -223,8 +257,8 @@ func TestFixMojibakePreservesValidChinese(t *testing.T) {
 		"刘悦spam":   "刘悦spam",
 		"MIC男团":    "MIC男团",
 		"CoCo李玟":   "CoCo李玟",
-		"周Ares":     "周Ares",
-		"Se駉rita":   "Señorita",
+		"周Ares":    "周Ares",
+		"Se駉rita":  "Señorita",
 	}
 	for in, want := range cases {
 		if got := fixTagText(in); got != want {
