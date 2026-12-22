@@ -299,10 +299,16 @@ def build_excel_row(card, link):
 
 
 def write_excel(rows):
+    # 写回前剔除已失效(gone)记录，避免与下载器的实时清理相互覆盖导致失效行复活
+    dst = load_download_state()
+    gone = {rid for rid, rec in dst.items() if rec.get("status") == "gone"}
+    if gone:
+        rows = {rid: r for rid, r in rows.items() if str(rid) not in gone}
     ordered = sorted(rows.values(), key=lambda r: int(r[0]) if str(r[0]).isdigit() else 0, reverse=True)
     tmp = EXCEL + ".tmp"
-    make_excel.write_xlsx(ordered, tmp)
-    os.replace(tmp, EXCEL)
+    with make_excel.excel_lock():
+        make_excel.write_xlsx(ordered, tmp)
+        os.replace(tmp, EXCEL)
 
 
 def fetch_link(session, rid, retries=8):
@@ -526,10 +532,19 @@ def run_cycle(args, wstate):
 
     scan_meta, scan_stats = scan_site(args.scan_workers)
     rows = load_excel_rows()
+    dst = load_download_state()
+    gone_ids = {rid for rid, rec in dst.items() if rec.get("status") == "gone"}
+    pruned = [rid for rid in rows.keys() if rid in gone_ids]
+    for rid in pruned:
+        del rows[rid]
+    if pruned:
+        write_excel(rows)
+        log("[cleanup] 从 Excel 移除 %d 条失效(gone)记录，剩余 %d 条" % (len(pruned), len(rows)))
     known = set(rows.keys())
     log("[scan] Excel 现有 %d 条记录" % len(rows))
 
-    new_cards = [card for rid, card in scan_meta.items() if str(rid) not in known]
+    new_cards = [card for rid, card in scan_meta.items()
+                 if str(rid) not in known and str(rid) not in gone_ids]
     new_cards.sort(key=lambda c: int(c["id"]), reverse=True)
     new_ids_found = set(str(c["id"]) for c in new_cards)
 
@@ -661,6 +676,14 @@ def run_cycle(args, wstate):
                 else:
                     events.append(("下载失败", info, txt))
                 log("[download] ID=%s 下载失败: %s" % (rid, txt))
+            elif rec and rec.get("status") == "failed" and int(rec.get("attempts") or 0) >= 3:
+                del pending[rid]
+                final_txt = "失败(停止重试: %s)" % (rec.get("error") or "failed")
+                if rid in log_action:
+                    events.append((log_action[rid], info, final_txt))
+                else:
+                    events.append(("下载失败(停止重试)", info, final_txt))
+                log("[download] ID=%s 停止重试: %s" % (rid, final_txt))
             else:
                 txt = describe_download_rec(rec) if rec else "未完成(未生成下载记录)"
                 if rc == 3:

@@ -609,6 +609,83 @@ def load_excel_links():
     return items
 
 
+_excel_del_lock = threading.Lock()
+_excel_del_pending = set()
+_EXCEL_DEL_THRESHOLD = 10
+
+
+def delete_excel_rows(ids):
+    """从 Excel 删除指定 ID 的行；失败时放回待清理队列稍后重试。"""
+    ids = [str(x).strip() for x in ids if str(x).strip()]
+    if not ids:
+        return 0
+    try:
+        import make_excel
+        n = make_excel.delete_xlsx_rows(EXCEL, ids)
+        if n:
+            log("已从 Excel 删除 %d 条失效记录: %s" % (n, ",".join(ids)))
+        return n
+    except Exception as e:
+        log("从 Excel 删除失效记录失败(%d条): %s" % (len(ids), e))
+        with _excel_del_lock:
+            _excel_del_pending.update(ids)
+        return 0
+
+
+def flush_excel_deletes(force=False):
+    """批量把失效记录从 Excel 删除；force=False 时仅在达到阈值后写盘。"""
+    with _excel_del_lock:
+        if not _excel_del_pending:
+            return 0
+        if not force and len(_excel_del_pending) < _EXCEL_DEL_THRESHOLD:
+            return 0
+        ids = sorted(_excel_del_pending)
+        _excel_del_pending.clear()
+    return delete_excel_rows(ids)
+
+
+def queue_excel_delete(rid):
+    """记入失效(gone)待清理队列，累计到阈值时立即从 Excel 删除。"""
+    with _excel_del_lock:
+        _excel_del_pending.add(str(rid))
+    flush_excel_deletes()
+
+
+def cleanup_parts(rid, dest_dir):
+    """清理某 id 失败/失效后残留的 .part 临时文件与空目录，返回清理文件数。"""
+    rid = str(rid)
+    removed = 0
+    try:
+        for name in os.listdir(dest_dir):
+            if name.startswith(rid + "_") and name.endswith(".part"):
+                try:
+                    os.remove(os.path.join(dest_dir, name))
+                    removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    sub = os.path.join(dest_dir, rid)
+    if os.path.isdir(sub):
+        for root, dirs, files in os.walk(sub):
+            for name in files:
+                if name.endswith(".part"):
+                    try:
+                        os.remove(os.path.join(root, name))
+                        removed += 1
+                    except OSError:
+                        pass
+        for root, dirs, files in os.walk(sub, topdown=False):
+            try:
+                if not os.listdir(root):
+                    os.rmdir(root)
+            except OSError:
+                pass
+    if removed:
+        log("已清理 id=%s 残留 .part 文件 %d 个" % (rid, removed))
+    return removed
+
+
 def load_state():
     state = {}
     if os.path.exists(STATE_FILE):
@@ -651,9 +728,12 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--dest", default=DEFAULT_DEST)
     ap.add_argument("--max-retries", type=int, default=3)
+    ap.add_argument("--max-total-attempts", type=int, default=0,
+                    help="失败项累计尝试次数上限（默认等于 --max-retries），达到后不再重试")
     ap.add_argument("--ids", default="")
     ap.add_argument("--save-interval", type=float, default=3.0)
-    ap.add_argument("--retry-failed", action="store_true")
+    ap.add_argument("--retry-failed", action="store_true",
+                    help="重试累计尝试次数未达上限的失败项")
     ap.add_argument("--mode", choices=["direct", "save"], default="direct")
     ap.add_argument("--progress-file", default=PROGRESS_FILE)
     ap.add_argument("--log-file", default=LOG)
@@ -667,6 +747,7 @@ def main():
     PROGRESS_FILE = args.progress_file
     LOG = args.log_file
     STATE_FILE = args.state_file
+    max_total = args.max_total_attempts if args.max_total_attempts > 0 else args.max_retries
 
     _min_free_bytes[0] = int(args.min_free_gb * 1e9) if args.min_free_gb > 0 else 0
     if _min_free_bytes[0] > 0:
@@ -705,9 +786,10 @@ def main():
             else:
                 gone_cnt += 1
             continue
-        if st and st.get("status") == "failed" and not args.retry_failed and int(st.get("attempts") or 1) >= args.max_retries:
-            fail_perm += 1
-            continue
+        if st and st.get("status") == "failed":
+            if not args.retry_failed or int(st.get("attempts") or 0) >= max_total:
+                fail_perm += 1
+                continue
         todo.append(it)
     if args.limit > 0:
         todo = todo[:args.limit]
@@ -761,6 +843,8 @@ def main():
             rec = {"id": rid, "status": "failed", "attempts": attempts, "error": "max_retry", "ts": int(time.time())}
         else:
             rec["attempts"] = attempts
+            if rec.get("status") == "failed" and rec.get("error") == "too_large":
+                rec["attempts"] = max_total
         with state_lock:
             state[rid] = rec
             with open(STATE_FILE, "a", encoding="utf-8") as f:
@@ -784,6 +868,13 @@ def main():
                 done_now, _counters["total"]))
         elif rec["status"] == "gone":
             log("[w%d] 失效 id=%s %s" % (wid, rec["id"], rec.get("error", "")))
+            queue_excel_delete(rec["id"])
+            cleanup_parts(rec["id"], args.dest)
+        elif rec["status"] == "failed":
+            log("[w%d] 失败 id=%s attempts=%s error=%s" % (
+                wid, rec["id"], rec.get("attempts", 0), rec.get("error", "")))
+            if int(rec.get("attempts") or 0) >= max_total:
+                cleanup_parts(rec["id"], args.dest)
         if done_now % 10 == 0:
             write_progress()
             persist_cookie(s)
@@ -798,13 +889,13 @@ def main():
             rid = str(it["id"])
             attempts = 0
             prev = state.get(rid)
-            if prev and prev.get("status") == "failed" and not args.retry_failed:
-                attempts = int(prev.get("attempts") or 1)
+            if prev and prev.get("status") == "failed":
+                attempts = int(prev.get("attempts") or 0)
             rec = None
 
             if task_type == "large":
                 try:
-                    while attempts < args.max_retries and not _auth_bad.is_set() and not _disk_full.is_set():
+                    while attempts < max_total and not _auth_bad.is_set() and not _disk_full.is_set():
                         attempts += 1
                         try:
                             rec = process_share(s, rid, it.get("title", ""), it["url"], target_fid, args.dest)
@@ -815,8 +906,8 @@ def main():
                             rec = None
                             break
                         except SkipShareError as e:
-                            log("[w%d] 跳过 id=%s %s" % (wid, rid, e))
-                            rec = "skipped"
+                            log("[w%d] 跳过 id=%s %s（记为 too_large，不再重试）" % (wid, rid, e))
+                            rec = {"id": rid, "status": "failed", "error": "too_large", "ts": int(time.time())}
                             break
                         except DiskFullError as e:
                             log("[w%d] id=%s 磁盘空间不足，暂停: %s" % (wid, rid, e))
@@ -837,8 +928,6 @@ def main():
                             large_q.appendleft(it)
                             work_cond.notify_all()
                         return
-                    if rec == "skipped":
-                        continue
                     rec, done_now = save_record(rid, rec, attempts)
                     log_and_progress(wid, rec, done_now, s)
                 finally:
@@ -850,7 +939,7 @@ def main():
             # task_type == "pending": 先判断大小，小文件直接下；大文件转入 large_q 排队
             pending_released = False
             try:
-                while attempts < args.max_retries and not _auth_bad.is_set() and not _disk_full.is_set():
+                while attempts < max_total and not _auth_bad.is_set() and not _disk_full.is_set():
                     attempts += 1
                     try:
                         prep = prepare_share(s, rid, it["url"])
@@ -862,9 +951,9 @@ def main():
                         if _min_free_bytes[0] > 0:
                             fb = free_bytes(args.dest)
                             if fb is not None and total_size > 0 and total_size > fb - _min_free_bytes[0]:
-                                log("[w%d] 跳过 id=%s 分享过大（需要 %.2fGB，可用 %.2fGB）" % (
+                                log("[w%d] 跳过 id=%s 分享过大（需要 %.2fGB，可用 %.2fGB），记为 too_large 不再重试" % (
                                     wid, rid, total_size / 1e9, fb / 1e9))
-                                rec = "skipped"
+                                rec = {"id": rid, "status": "failed", "error": "too_large", "ts": int(time.time())}
                                 break
                         if large_threshold > 0 and total_size >= large_threshold:
                             with work_cond:
@@ -882,8 +971,8 @@ def main():
                         rec = None
                         break
                     except SkipShareError as e:
-                        log("[w%d] 跳过 id=%s %s" % (wid, rid, e))
-                        rec = "skipped"
+                        log("[w%d] 跳过 id=%s %s（记为 too_large，不再重试）" % (wid, rid, e))
+                        rec = {"id": rid, "status": "failed", "error": "too_large", "ts": int(time.time())}
                         break
                     except DiskFullError as e:
                         log("[w%d] id=%s 磁盘空间不足，暂停: %s" % (wid, rid, e))
@@ -894,7 +983,7 @@ def main():
                         log("[w%d] id=%s 第%d次失败: %s" % (wid, rid, attempts, str(e)[:200]))
                         rec = None
                         time.sleep(1.5 * attempts)
-                if rec in ("deferred", "skipped"):
+                if rec == "deferred":
                     continue
                 if rec is None and _auth_bad.is_set():
                     with work_cond:
@@ -917,7 +1006,9 @@ def main():
     def reporter():
         while not _auth_bad.is_set() and not _disk_full.is_set() and not all(t is None for t in threads):
             write_progress({"state": "running"})
+            flush_excel_deletes()
             time.sleep(5)
+        flush_excel_deletes(force=True)
         write_progress({"state": "paused_space" if _disk_full.is_set() else ("stopped" if _auth_bad.is_set() else "finished")})
 
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(args.workers)]
@@ -931,6 +1022,7 @@ def main():
             if not _disk_full.is_set():
                 write_progress({"state": "running"})
     final_state = "auth_failed" if _auth_bad.is_set() else ("paused_space" if _disk_full.is_set() else "finished")
+    flush_excel_deletes(force=True)
     write_progress({"state": final_state})
     if _auth_bad.is_set():
         log("因认证失效中止，请重新扫码登录后重跑本脚本即可断点续传。")

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """阶段3：合并元数据与网盘链接，生成 Excel (.xlsx，纯标准库实现)。"""
+import fcntl
 import json
 import os
 import re
+import xml.etree.ElementTree as ET
 import zipfile
 
 META = "/tmp/52ape_meta.jsonl"
@@ -32,6 +34,82 @@ COLS = [
 ]
 
 ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+EXCEL_LOCK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "excel.lock")
+NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+
+
+class excel_lock:
+    """跨进程 Excel 写入互斥锁（logs/excel.lock），下载器与 watcher 共用。"""
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(EXCEL_LOCK), exist_ok=True)
+        self._f = open(EXCEL_LOCK, "a+")
+        fcntl.flock(self._f.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            fcntl.flock(self._f.fileno(), fcntl.LOCK_UN)
+        finally:
+            self._f.close()
+
+
+def read_xlsx_rows(path):
+    """读取 xlsx 数据行（第 1 行为表头），返回 {id: [12列值]}。"""
+    if not os.path.exists(path):
+        return {}
+    z = zipfile.ZipFile(path)
+    try:
+        root = ET.fromstring(z.read("xl/worksheets/sheet1.xml"))
+    finally:
+        z.close()
+    ncols = len(COLS)
+    rows = {}
+    for row in root.findall(".//m:sheetData/m:row", NS):
+        vals = [""] * ncols
+        for c in row.findall("m:c", NS):
+            ref = c.get("r") or ""
+            mm = re.match(r"([A-Z]+)", ref)
+            if not mm:
+                continue
+            idx = 0
+            for ch in mm.group(1):
+                idx = idx * 26 + (ord(ch) - 64)
+            idx -= 1
+            if idx < 0 or idx >= ncols:
+                continue
+            t = c.find(".//m:t", NS)
+            if t is not None:
+                vals[idx] = t.text or ""
+            else:
+                v = c.find("m:v", NS)
+                vals[idx] = v.text if v is not None and v.text else ""
+        rid = str(vals[0]).strip()
+        if not rid or rid == "ID":
+            continue
+        rows[rid] = vals
+    return rows
+
+
+def delete_xlsx_rows(path, ids):
+    """删除 xlsx 中指定 ID 的行（加锁并原子替换），返回实际删除的行数。"""
+    ids = set(str(x).strip() for x in ids if str(x).strip())
+    if not ids:
+        return 0
+    with excel_lock():
+        rows = read_xlsx_rows(path)
+        removed = 0
+        for rid in ids:
+            if rid in rows:
+                del rows[rid]
+                removed += 1
+        if removed:
+            ordered = sorted(rows.values(), key=lambda r: int(r[0]) if str(r[0]).isdigit() else 0, reverse=True)
+            tmp = path + ".tmp"
+            write_xlsx(ordered, tmp)
+            os.replace(tmp, path)
+        return removed
 
 
 def xml_escape(s):
