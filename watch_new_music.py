@@ -57,7 +57,10 @@ _log_lock = threading.Lock()
 
 def log(msg):
     line = "[%s] %s" % (time.strftime("%F %T"), msg)
-    print(line, flush=True)
+    try:
+        print(line, flush=True)
+    except Exception:
+        pass
     try:
         with _log_lock:
             os.makedirs(LOG_DIR, exist_ok=True)
@@ -403,9 +406,19 @@ def load_watch_state():
 
 def save_watch_state(state):
     tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, STATE_FILE)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, STATE_FILE)
+        return True
+    except OSError as e:
+        # 磁盘满等写失败时保留旧状态文件，并清掉可能残留的半截 tmp
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        log("保存状态文件失败: %s" % e)
+        return False
 
 
 def append_daily_log(date_str, action, info, status_text):
