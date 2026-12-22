@@ -1,9 +1,0 @@
-server_url: "http://127.0.0.1:8080"
-agent_id: "home-music"
-agent_token: "local-dev-agent-token"
-library_dir: "../downloads"
-excel_path: "../52ape全部音乐列表.xlsx"
-local_listen: "127.0.0.1:8088"
-db_path: "./data/library.db"
-heartbeat_sec: 30
-probe_interval_sec: 300
