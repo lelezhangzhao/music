@@ -107,6 +107,8 @@ func fixMojibake(s string) string {
 	allLatin1 := true
 	nonASCII := 0
 	consec := false
+	maxRun := 0
+	run := 0
 	for i, r := range runes {
 		if r > 0xFF {
 			allLatin1 = false
@@ -114,12 +116,18 @@ func fixMojibake(s string) string {
 		}
 		if r >= 0x80 {
 			nonASCII++
+			run++
+			if run > maxRun {
+				maxRun = run
+			}
 			if i > 0 && runes[i-1] >= 0x80 {
 				consec = true
 			}
+		} else {
+			run = 0
 		}
 	}
-	if allLatin1 && consec && nonASCII >= 2 && nonASCII*4 >= len(runes) {
+	if allLatin1 && consec && nonASCII >= 2 && (nonASCII*4 >= len(runes) || maxRun >= 4) {
 		raw := make([]byte, 0, len(runes))
 		for _, r := range runes {
 			raw = append(raw, byte(r))

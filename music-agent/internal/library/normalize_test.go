@@ -27,6 +27,8 @@ func TestCleanTitle(t *testing.T) {
 		"歌名【www.yym4.com 更多打包下载】": "歌名",
 		"foo.flac": "foo",
 		"¿¨Â·Àï":   "卡路里",
+		"¡¾3D»·ÈÆ¡¿-Animals (UK Radio Edit)": "【3D环绕】-Animals (UK Radio Edit)",
+		"°®Äã (DJ BK Remix)":                 "爱你 (DJ BK Remix)",
 	}
 	for in, want := range cases {
 		if got := cleanTitle(in); got != want {
