@@ -59,6 +59,13 @@ func NewService(lib *library.Library, store *Store, provider Provider) *Service 
 
 func (s *Service) Store() *Store { return s.store }
 
+// refreshDerived 在歌词变化后重算该曲的语种/标签（仅当与旧值不同时落库）。
+func (s *Service) refreshDerived(trackID string) {
+	if s.lib != nil {
+		s.lib.RefreshDerived(trackID)
+	}
+}
+
 // Wake nudges the background filler (e.g. after a manual override was removed).
 func (s *Service) Wake() {
 	select {
@@ -184,6 +191,7 @@ func (s *Service) doFetch(ctx context.Context, track model.Track, refresh bool) 
 		if err != nil {
 			return nil, err
 		}
+		s.refreshDerived(track.ID)
 		log.Printf("lyrics: local source=%s track=%s synced=%v lines=%d",
 			saved.Source, track.ID, saved.Synced, len(saved.Lines))
 		return saved, nil
@@ -209,6 +217,7 @@ func (s *Service) doFetch(ctx context.Context, track model.Track, refresh bool) 
 		if saveErr != nil {
 			return nil, saveErr
 		}
+		s.refreshDerived(track.ID)
 		log.Printf("lyrics: fetch error track=%s: %v", track.ID, err)
 		return saved, nil
 	}
@@ -239,6 +248,7 @@ func (s *Service) doFetch(ctx context.Context, track model.Track, refresh bool) 
 	if err != nil {
 		return nil, err
 	}
+	s.refreshDerived(track.ID)
 	if refresh {
 		log.Printf("lyrics: refresh track=%q/%q -> status=%s synced=%v lines=%d",
 			track.Title, track.Artist, saved.Status, saved.Synced, len(saved.Lines))
@@ -332,6 +342,7 @@ func (s *Service) PutManual(ctx context.Context, trackID, raw string) (*Record, 
 	if err != nil {
 		return nil, err
 	}
+	s.refreshDerived(trackID)
 	log.Printf("lyrics: manual import track=%s synced=%v lines=%d version=%d",
 		trackID, saved.Synced, len(saved.Lines), saved.Version)
 	return saved, nil
@@ -346,6 +357,7 @@ func (s *Service) DeleteOverride(ctx context.Context, trackID string) error {
 	if err := s.store.Delete(ctx, trackID); err != nil {
 		return err
 	}
+	s.refreshDerived(trackID)
 	log.Printf("lyrics: cleared track=%s, scheduled refetch", trackID)
 	s.Wake()
 	return nil

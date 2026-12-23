@@ -1,3 +1,5 @@
+import 'models.dart';
+
 class SortOption {
   const SortOption(this.value, this.label);
 
@@ -43,6 +45,64 @@ class FilterChipEntry {
 
 /// 默认筛选语种：中文歌在曲库中归入「华语」。
 const Set<String> kDefaultFilterLangs = <String>{'华语'};
+
+/// 「轻音乐」语种标签：服务端把带「轻音乐」派生标签的纯音乐曲目折算成该语种分面值。
+const String kLightMusicLang = '轻音乐';
+
+/// 语种分面在筛选面板的展示顺序：语言在前，轻音乐/纯音乐等乐器类标记随后，
+/// 「未知」置末；未列出的值保持后端返回顺序（按数量降序）附在最后。
+const List<String> kLangFacetOrder = <String>[
+  '华语',
+  '粤语',
+  '英语',
+  '日语',
+  '韩语',
+  kLightMusicLang,
+  '纯音乐',
+  '未知',
+];
+
+/// 语种分面固定展示的标签：旧曲库分面里没有该值时补一个计数为 0 的占位项
+/// （面板置灰不可选并给出提示），保证新标签可见、曲库更新后自动可用。
+const List<String> kOptionalLangFacets = <String>[kLightMusicLang];
+
+/// 语种分面是否可选：计数为 0 的占位项表示当前曲库暂无该语种的数据。
+bool isLangFacetAvailable(FacetItem item) => item.count > 0;
+
+List<FacetItem> _langFacetsOrdered(
+  List<FacetItem> items, {
+  required bool fillOptional,
+}) {
+  final known = <String, FacetItem>{};
+  final extras = <FacetItem>[];
+  for (final item in items) {
+    if (kLangFacetOrder.contains(item.value)) {
+      known.putIfAbsent(item.value, () => item);
+    } else {
+      extras.add(item);
+    }
+  }
+  final out = <FacetItem>[];
+  for (final value in kLangFacetOrder) {
+    final existing = known[value];
+    if (existing != null) {
+      out.add(existing);
+    } else if (fillOptional && kOptionalLangFacets.contains(value)) {
+      out.add(FacetItem(value: value, count: 0));
+    }
+  }
+  out.addAll(extras);
+  return out;
+}
+
+/// 按 [kLangFacetOrder] 重排语种分面（不补占位项）。
+List<FacetItem> orderLangFacets(List<FacetItem> items) =>
+    _langFacetsOrdered(items, fillOptional: false);
+
+/// 筛选面板展示的语种分面：排序后为 [kOptionalLangFacets] 中缺失的值补
+/// 计数为 0 的占位项（[isLangFacetAvailable] 为 false，面板置灰并提示）。
+List<FacetItem> langFacetsForPanel(List<FacetItem> items) =>
+    _langFacetsOrdered(items, fillOptional: true);
 
 /// 曲库筛选条件：不同维度 AND，同维度多选 OR。
 class TrackFilter {

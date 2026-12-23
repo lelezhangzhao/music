@@ -68,6 +68,11 @@ func main() {
 
 	ctrl := control.New(cfg.ServerURL, cfg.AgentID, cfg.AgentToken)
 	syncer := newSyncer(ctrl, lib)
+	// 歌词拉取会改变单曲的语种/标签推导（如英文歌拿到中文歌词），
+	// 单曲重算后把变化推给服务端，不依赖下一次全量 Scan。
+	lib.SetTrackUpdateHook(func(t model.Track) {
+		syncer.applyDelta(library.ScanResult{Updated: []model.Track{t}})
+	})
 
 	var scanMu sync.Mutex
 	enrichCh := make(chan struct{}, 1)

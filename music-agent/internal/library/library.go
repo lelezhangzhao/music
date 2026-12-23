@@ -27,7 +27,7 @@ const schemaVersion = "3"
 
 // trackBuildVersion is bumped whenever buildTrack output changes so that the
 // next Scan rebuilds metadata from files without wiping the tracks table.
-const trackBuildVersion = "12"
+const trackBuildVersion = "13"
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tracks (
@@ -127,6 +127,10 @@ type Library struct {
 
 	overrides map[string]overrideRow
 	folders   map[string]folderInfo
+
+	// onTrackUpdate 在单曲派生字段（lang/category/tags）被重算时回调，
+	// 用于把变化同步给服务端。
+	onTrackUpdate func(model.Track)
 }
 
 func Open(root, dbPath, excelPath string) (*Library, error) {
@@ -849,6 +853,69 @@ func (l *Library) lyricsHint(trackID string) (status, lines string) {
 		return "", ""
 	}
 	return status, lines
+}
+
+// SetTrackUpdateHook registers the callback used to push single-track derived
+// metadata changes (e.g. after lyrics were fetched) to the catalog sync.
+func (l *Library) SetTrackUpdateHook(fn func(model.Track)) {
+	l.mu.Lock()
+	l.onTrackUpdate = fn
+	l.mu.Unlock()
+}
+
+// RefreshDerived recomputes lang/category/tags for one track from its current
+// metadata + lyrics and persists the result. Scan only rebuilds tracks whose
+// file changed (or when trackBuildVersion is bumped), so without this a lyrics
+// record fetched after the scan would never affect the track's language.
+// It returns the (possibly updated) track and whether anything changed.
+func (l *Library) RefreshDerived(id string) (model.Track, bool) {
+	l.mu.RLock()
+	track, ok := l.tracks[id]
+	rel := l.rels[id]
+	hook := l.onTrackUpdate
+	l.mu.RUnlock()
+	if !ok || rel == "" {
+		return model.Track{}, false
+	}
+
+	var meta *ExcelMeta
+	if strings.Contains(rel, "/") {
+		meta = l.folderMetaByTop(rel[:strings.Index(rel, "/")])
+	} else {
+		meta = l.fileMetaByRel(rel)
+	}
+	siteLang, category := "", ""
+	if meta != nil {
+		siteLang = normalizeLang(meta.Lang)
+		category = strings.TrimSpace(meta.Category)
+	}
+	lyricsStatus, lyricsLines := l.lyricsHint(id)
+	lang := resolveTrackLang(siteLang, track.Title, track.Artist, track.Album, track.Genre, category, lyricsStatus, lyricsLines)
+	category = remapLangCategory(category, lang)
+	tags := deriveTags(track.Title, track.Artist, track.Album, track.Genre, category, lang, rel)
+	if lang == track.Lang && category == track.Category && reflect.DeepEqual(tags, track.Tags) {
+		return track, false
+	}
+
+	updated := track
+	updated.Lang = lang
+	updated.Category = category
+	updated.Tags = tags
+	if l.db != nil {
+		if _, err := l.db.Exec(`UPDATE tracks SET lang = ?, category = ?, tags = ? WHERE id = ?`,
+			lang, category, marshalStrings(tags), id); err != nil {
+			log.Printf("library: refresh derived %s: %v", id, err)
+			return track, false
+		}
+	}
+	l.mu.Lock()
+	l.tracks[id] = updated
+	l.mu.Unlock()
+	l.version.Add(1)
+	if hook != nil {
+		hook(updated)
+	}
+	return updated, true
 }
 
 func (l *Library) persist(res ScanResult, newRels map[string]string, renameID map[string]string, overrides map[string]overrideRow, newFolders map[string]folderInfo) error {
