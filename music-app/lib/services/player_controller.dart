@@ -47,9 +47,9 @@ class PlayerController extends ChangeNotifier
       applyVolume: (volume) => _player.setVolume(volume),
     );
     _fader.reset(_volumeState.gain);
-    _dailyPrefetch = DailyPrefetchCoordinator(
+    _nextPrefetch = NextTrackPrefetchCoordinator(
       cache: cache,
-      isEnabled: () => _prefs?.getBool(kDailyPrefetchEnabledPref) ?? true,
+      isEnabled: () => _prefs?.getBool(kNextPrefetchEnabledPref) ?? true,
     );
     _restoreSnapshot();
     _focus = createAudioFocusCoordinator();
@@ -159,7 +159,7 @@ class PlayerController extends ChangeNotifier
   final AudioPlayer _player = AudioPlayer();
   late final PlaybackFader _fader;
   late final AudioFocusCoordinator _focus;
-  late final DailyPrefetchCoordinator _dailyPrefetch;
+  late final NextTrackPrefetchCoordinator _nextPrefetch;
   Future<void>? _audioContextFuture;
 
   StreamSubscription<Duration>? _posSub;
@@ -283,7 +283,7 @@ class PlayerController extends ChangeNotifier
     _queueSource = source;
     _queueSourceTracked = true;
     _schedulePersist();
-    if (playing) _scheduleDailyPrefetch();
+    if (playing) _scheduleNextPrefetch();
     notifyListeners();
     return true;
   }
@@ -303,9 +303,9 @@ class PlayerController extends ChangeNotifier
       current = _queue.current;
       _schedulePersist();
       if (playing) {
-        _scheduleDailyPrefetch();
+        _scheduleNextPrefetch();
       } else {
-        _dailyPrefetch.cancel();
+        _nextPrefetch.cancel();
       }
       notifyListeners();
       return true;
@@ -337,7 +337,7 @@ class PlayerController extends ChangeNotifier
     _fader.reset(0);
     cache?.setNowPlaying(current?.id);
     cache?.setPlaybackActive(false);
-    _dailyPrefetch.cancel();
+    _nextPrefetch.cancel();
     _schedulePersist();
     notifyListeners();
     return true;
@@ -385,7 +385,7 @@ class PlayerController extends ChangeNotifier
       _schedulePersist();
       notifyListeners();
       unawaited(_fader.fadeIn(target: volume));
-      _scheduleDailyPrefetch();
+      _scheduleNextPrefetch();
     } catch (e) {
       if (_disposed || seq != _playSequence) return;
       error = '恢复播放失败：$e';
@@ -412,7 +412,7 @@ class PlayerController extends ChangeNotifier
       if (_disposed || seq != _playSequence) return;
       playing = false;
       cache?.setPlaybackActive(false);
-      _dailyPrefetch.cancel();
+      _nextPrefetch.cancel();
       if (releaseAudioFocus) unawaited(_focus.setActive(false));
       _schedulePersist();
       notifyListeners();
@@ -502,7 +502,7 @@ class PlayerController extends ChangeNotifier
     _queue.setMode(mode);
     unawaited(_prefs?.setString('playback_mode', mode.name));
     _schedulePersist();
-    if (playing) _scheduleDailyPrefetch();
+    if (playing) _scheduleNextPrefetch();
     notifyListeners();
   }
 
@@ -522,7 +522,7 @@ class PlayerController extends ChangeNotifier
       ended = true;
       playing = false;
       cache?.setPlaybackActive(false);
-      _dailyPrefetch.cancel();
+      _nextPrefetch.cancel();
       _interruptedForResume = false;
       _focusDucked = false;
       unawaited(_focus.setActive(false));
@@ -537,7 +537,7 @@ class PlayerController extends ChangeNotifier
     if (_disposed || _queue.isEmpty) return;
     final track = _queue.current;
     if (track == null) return;
-    _dailyPrefetch.cancel(clear: false);
+    _nextPrefetch.cancel(clear: false);
     final seq = ++_playSequence;
     if (startAt == Duration.zero || track.id != _lastStartedTrackId) {
       _stallRecoverCount = 0;
@@ -644,10 +644,10 @@ class PlayerController extends ChangeNotifier
       // 记录播放次数/时间，并在后台把这首歌缓存到本机（下次直接本地播放）
       cache?.recordPlayback(track, connection.ensureTunnel, policy: policy);
       history?.record(track);
-      _scheduleDailyPrefetch();
+      _scheduleNextPrefetch();
     } catch (e) {
       if (_disposed || seq != _playSequence) return;
-      _dailyPrefetch.cancel();
+      _nextPrefetch.cancel();
       // 超时后底层可能仍在准备并迟到起播，主动停止一次避免“幽灵播放”。
       unawaited(_player.stop().catchError((Object _) {}));
       unawaited(_focus.setActive(false));
@@ -661,22 +661,24 @@ class PlayerController extends ChangeNotifier
     }
   }
 
-  /// 为当日每日推荐队列调度下一首预取（非当日来源会立即清理预取）。
-  void _scheduleDailyPrefetch() {
-    _dailyPrefetch.schedule(
-      queueSource: _queueSource,
-      upcomingProvider: () => _queue.upcoming(limit: 1),
+  /// 为当前队列的下一首调度预取（仅多缓存一首；无下一首时会清理预取）。
+  void _scheduleNextPrefetch() {
+    _nextPrefetch.schedule(
+      upcomingProvider: () {
+        final next = _queue.peekNext();
+        return next == null ? const <Track>[] : <Track>[next];
+      },
       isPlaying: () => !_disposed && playing && _sourceReady && error == null,
       tunnelProvider: connection.ensureTunnel,
       policy: policy,
     );
   }
 
-  /// 偏好开关变化后重新评估预取（例如刚在设置里打开每日下一首预取）。
-  void refreshDailyPrefetch() {
+  /// 偏好开关变化后重新评估预取（例如刚在设置里打开下一首预缓存）。
+  void refreshNextPrefetch() {
     if (_disposed || current == null) return;
     if (playing && _sourceReady && error == null) {
-      _scheduleDailyPrefetch();
+      _scheduleNextPrefetch();
     }
   }
 
@@ -913,7 +915,7 @@ class PlayerController extends ChangeNotifier
     _completeSub?.cancel();
     _stateSub?.cancel();
     _eventSub?.cancel();
-    _dailyPrefetch.dispose();
+    _nextPrefetch.dispose();
     unawaited(_focus.dispose());
     _player.dispose();
     super.dispose();

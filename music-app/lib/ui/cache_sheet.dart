@@ -328,7 +328,7 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
           const SizedBox(height: 12),
           _buildPowerampCard(stats),
           const SizedBox(height: 12),
-          _buildDailyPrefetchCard(),
+          _buildNextPrefetchCard(),
           const SizedBox(height: 12),
           _buildBluetoothCard(),
           const SizedBox(height: 18),
@@ -398,7 +398,7 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
                 Expanded(
                   child: Text(
                     '收藏歌曲会利用空闲时段（暂停/未播放）后台缓存原码率；'
-                    '未收藏歌曲统一缓存 128K 省流版（含每日推荐预取），'
+                    '未收藏歌曲统一缓存 128K 省流版（含下一首预缓存），'
                     '本身 ≤192K 的轻曲目直接缓存原文件；'
                     '超过总上限时优先删除高码率原文件，省流 128K 有独立配额（默认 5 GB），'
                     '同曲已缓存原文件后超过 7 天未命中的 128K 副本会自动清理；'
@@ -599,7 +599,7 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildDailyPrefetchCard() {
+  Widget _buildNextPrefetchCard() {
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -617,7 +617,7 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '每日推荐下一首预取',
+                  '下一首预缓存',
                   style: TextStyle(
                     fontSize: 14,
                     fontWeight: FontWeight.w600,
@@ -626,7 +626,8 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
                 ),
                 SizedBox(height: 3),
                 Text(
-                  '播放当日推荐列表时提前缓存下一首（非收藏重曲目缓存 128K 省流版，轻曲目直接缓存原文件），切换下一首更流畅。',
+                  '播放任意列表时提前缓存下一首：当前歌曲缓存完成后再处理，最多只多缓存一首'
+                  '（非收藏重曲目缓存 128K 省流版，轻曲目直接缓存原文件），切换下一首更流畅。',
                   style: TextStyle(
                     fontSize: 11.5,
                     height: 1.35,
@@ -637,10 +638,10 @@ class _CacheSheetState extends State<CacheSheet> with WidgetsBindingObserver {
             ),
           ),
           Switch(
-            key: const ValueKey('daily-prefetch-switch'),
-            value: widget.controller.dailyPrefetchEnabled,
+            key: const ValueKey('next-prefetch-switch'),
+            value: widget.controller.nextPrefetchEnabled,
             onChanged: (value) =>
-                widget.controller.setDailyPrefetchEnabled(value),
+                widget.controller.setNextPrefetchEnabled(value),
           ),
         ],
       ),

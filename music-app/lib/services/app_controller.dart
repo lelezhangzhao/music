@@ -106,17 +106,17 @@ class AppController extends ChangeNotifier {
   /// 是否启用蓝牙耳机自动播放/断开自动暂停（默认开启）。
   bool bluetoothAutoPlay = true;
 
-  /// 是否启用「每日推荐下一首预取」（默认开启）。
-  bool get dailyPrefetchEnabled =>
-      _prefs?.getBool(kDailyPrefetchEnabledPref) ?? true;
+  /// 是否启用「下一首预缓存」（默认开启）。
+  bool get nextPrefetchEnabled =>
+      _prefs?.getBool(kNextPrefetchEnabledPref) ?? true;
 
-  /// 手动开关「每日推荐下一首预取」（播放当日推荐列表时提前缓存下一首）。
-  Future<void> setDailyPrefetchEnabled(bool value) async {
+  /// 手动开关「下一首预缓存」（播放任意列表时提前缓存下一首）。
+  Future<void> setNextPrefetchEnabled(bool value) async {
     try {
-      await _prefs?.setBool(kDailyPrefetchEnabledPref, value);
+      await _prefs?.setBool(kNextPrefetchEnabledPref, value);
     } catch (_) {}
     if (value) {
-      player?.refreshDailyPrefetch();
+      player?.refreshNextPrefetch();
     } else {
       audioCache?.clearPrefetch();
     }

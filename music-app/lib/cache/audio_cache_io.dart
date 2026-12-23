@@ -597,6 +597,7 @@ class IoAudioCache extends AudioCache {
       stat.lastPlayedAt = _nowMs();
       _trimStats();
       _scheduleSave();
+      _prepareCurrentPlayback(track);
       _enqueuePlayback(track, tunnelProvider, policy);
     }());
   }
@@ -608,6 +609,35 @@ class IoAudioCache extends AudioCache {
       return const <String>[cacheVariantLow128];
     }
     return const <String>[cacheVariantOrig];
+  }
+
+  /// 新曲开始播放时整理后台缓存队列：
+  /// - 丢弃其它曲目排队的普通缓存任务（收藏空闲任务保留）；
+  /// - 清空旧预取窗口，当前曲目的排队预取任务由随后入队按当前优先级重建；
+  /// - 正在进行的预取若属于其它曲目，在分片边界中止。
+  void _prepareCurrentPlayback(Track currentTrack) {
+    final staleQueueKeys = _queue.keys
+        .where((key) =>
+            cacheTrackIdOf(key) != currentTrack.id && !_queueIdle.contains(key))
+        .toList();
+    for (final key in staleQueueKeys) {
+      _removeQueuedTask(key);
+    }
+
+    for (final key in _prefetchQueue.keys.toList()) {
+      _prefetchQueue.remove(key);
+      _prefetchProviders.remove(key);
+      _prefetchVariants.remove(key);
+      _prefetchModes.remove(key);
+      _prefetchPriorities.remove(key);
+      _scheduled.remove(key);
+    }
+    _prefetchDesired.clear();
+
+    final active = _activePrefetchKey;
+    if (active != null && cacheTrackIdOf(active) != currentTrack.id) {
+      _prefetchGeneration++;
+    }
   }
 
   void _enqueuePlayback(
@@ -871,7 +901,12 @@ class IoAudioCache extends AudioCache {
                       !isFavoriteTrack(track.id)
                   : isPrefetch
                       ? () => generation != _prefetchGeneration
-                      : null,
+                      : () {
+                          final nowPlaying = _nowPlayingId;
+                          return nowPlaying != null &&
+                              nowPlaying.isNotEmpty &&
+                              track.id != nowPlaying;
+                        },
             );
           }
         } catch (e) {
