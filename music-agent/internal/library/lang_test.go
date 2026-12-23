@@ -1,6 +1,9 @@
 package library
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestFilenameAndFolderRID(t *testing.T) {
 	cases := []struct {
@@ -290,6 +293,8 @@ func TestNormalizeLang(t *testing.T) {
 		"华 语": LangChinese,
 		"韩 语": LangKorean,
 		"纯音乐": LangPure,
+		"輕音樂": LangPure,
+		"轻音乐": LangPure,
 		"英语":  LangEnglish,
 		"":    "",
 	}
@@ -297,5 +302,107 @@ func TestNormalizeLang(t *testing.T) {
 		if got := normalizeLang(in); got != want {
 			t.Errorf("normalizeLang(%q)=%q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestLangFromLyricsIgnoresProviderPlaceholders(t *testing.T) {
+	longEnglish := `[{"time_ms":0,"text":"` + strings.Repeat("la la la ", 20) +
+		`未经许可不得翻唱"}]`
+	cases := []struct {
+		name, status, lines, want string
+	}{
+		{"placeholder claiming instrumental", "ok",
+			`[{"time_ms":0,"text":"此歌曲为没有填词的纯音乐，请您欣赏"}]`, LangPure},
+		{"short promo ad ignored", "ok",
+			`[{"time_ms":0,"text":"公众号 音影社"}]`, ""},
+		{"pack download ad ignored", "ok",
+			`[{"time_ms":0,"text":"【熊猫无损音乐www.xmwav.net】更多打包资源下载"}]`, ""},
+		{"placeholder with spacing", "ok",
+			`[{"time_ms":0,"text":"此歌曲为 没有填词的纯音乐，请欣赏"}]`, LangPure},
+		{"instrumental status", "instrumental", "", LangPure},
+		{"real english lyrics", "ok",
+			`[{"time_ms":0,"text":"I'm letting go of you tonight"}]`, LangEnglish},
+		{"long real lyrics keep copyright line", "ok", longEnglish, LangEnglish},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := langFromLyrics(c.status, c.lines); got != c.want {
+				t.Fatalf("langFromLyrics=%q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestResolveTrackLangPlaceholderLyrics(t *testing.T) {
+	cases := []struct {
+		name                   string
+		site, title, artist    string
+		lyricsSt, lyrics, want string
+	}{
+		{"provider placeholder marks english track pure", "英语", "Lonely Heart", "The Ventures", "ok",
+			`[{"time_ms":0,"text":"此歌曲为没有填词的纯音乐，请您欣赏"}]`, LangPure},
+		{"promo ad no longer turns english song chinese", "英语", "Faith", "Kendrick Lamar", "ok",
+			`[{"time_ms":0,"text":"公众号 音影社"}]`, LangEnglish},
+		{"placeholder narration ignored", "英语", "Open Arms", "庾澄庆", "ok",
+			`[{"time_ms":0,"text":"此歌曲为没有填词的口白，请您欣赏"}]`, LangEnglish},
+		{"real chinese lyrics still decide language", "英语", "Hello", "Adele", "ok",
+			`[{"time_ms":0,"text":"你好吗 我很好 谢谢你的爱"}]`, LangChinese},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := resolveTrackLang(c.site, c.title, c.artist, "", "", "", c.lyricsSt, c.lyrics)
+			if got != c.want {
+				t.Fatalf("resolveTrackLang=%q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// 源站语种列标「纯音乐」时不能被汉字专辑/演奏者名改判成华语/英语。
+func TestResolveTrackLangPureSite(t *testing.T) {
+	cases := []struct {
+		name                   string
+		site, title, artist    string
+		album, category        string
+		lyricsSt, lyrics, want string
+	}{
+		{"pure site keeps latin title with han album", "纯音乐", "Beyond the Sundial", "Bandari", "班得瑞 仙境", "", "", "", LangPure},
+		{"pure site keeps song with han artist", "纯音乐", "Victory", "班得瑞", "", "", "", "", LangPure},
+		{"pure site still respects real chinese lyrics", "纯音乐", "Some Song", "Bandari", "", "", "ok",
+			`[{"time_ms":0,"text":"你好吗 我很好 谢谢你的爱"}]`, LangChinese},
+		{"pure category still wins over chinese metadata", "华语", "卡农", "纯音乐", "", "纯音乐", "", "", LangPure},
+		{"light music normalizes into pure bucket", "轻音乐", "卡农", "群星", "", "", "", "", LangPure},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := resolveTrackLang(c.site, c.title, c.artist, c.album, "", c.category, c.lyricsSt, c.lyrics)
+			if got != c.want {
+				t.Fatalf("resolveTrackLang=%q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// 源站标「英语」且标题是纯拉丁文时，不能被中文歌手名改判成华语。
+func TestResolveTrackLangEnglishSiteLatinTitle(t *testing.T) {
+	cases := []struct {
+		name                string
+		site, title, artist string
+		want                string
+	}{
+		{"han artist singing english song", "英语", "Big girl", "尚雯婕", LangEnglish},
+		{"han artist english cover", "英语", "Open Arms", "庾澄庆", LangEnglish},
+		{"han title stays chinese", "英语", "一路生花", "温奕心", LangChinese},
+		{"chinese version marker wins", "英语", "Big girl (中文版)", "尚雯婕", LangChinese},
+		{"korean artist still korean", "英语", "DNA", "BTS", LangKorean},
+		{"cantonese site untouched", "粤语", "Open Arms", "庾澄庆", LangCantonese},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := resolveTrackLang(c.site, c.title, c.artist, "", "", "", "", "")
+			if got != c.want {
+				t.Fatalf("resolveTrackLang=%q, want %q", got, c.want)
+			}
+		})
 	}
 }

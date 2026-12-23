@@ -365,7 +365,7 @@ func applySync(tx *sql.Tx, agentID string, reset bool, tracks []Track, removed [
 				continue
 			}
 			if _, err := upsert.Exec(agentID, t.ID, t.RID, t.Title, t.Artist, t.Album, t.Ext,
-				t.Size, t.Mtime, t.Duration, t.Lang, t.Category, t.Composer, t.Genre, t.Year); err != nil {
+				t.Size, t.Mtime, t.Duration, deriveLang(t.Lang, t.Category), t.Category, t.Composer, t.Genre, t.Year); err != nil {
 				return err
 			}
 			if _, err := delArtists.Exec(agentID, t.ID); err != nil {
@@ -421,6 +421,157 @@ func escapeLike(v string) string {
 	return v
 }
 
+// 语种标签归一化。
+//
+// 曲目的 lang 由 music-agent 判定并写入；服务端不做语种判定，也不改写别的
+// 语种桶，只把「同一语种的不同写法」（历史数据 / 其它数据源写入的「中文」
+// 「國語」「Mandarin」等）折叠到统一桶名，避免：
+//  1. APP 以 lang=华语 筛选时漏掉写成「中文」「国语」的华语歌；
+//  2. 语种分面里同时出现「华语」「中文」两个重复入口，计数被拆散。
+//
+// 「轻音乐」是「纯音乐」下的细分桶：music-agent 把轻音乐曲目的语种仍写成
+// 「纯音乐」，只在 track_tags 上额外打「轻音乐」标签。服务端在筛选/分面层
+// 把「轻音乐」作为子桶桥接（见 langWhereClause / addLightMusicFacet），
+// 二者不合并成同一个桶名；历史数据里直接写 lang=轻音乐 的行仍然保留。
+var langAliases = map[string]string{
+	"华语": "华语", "華語": "华语", "中文": "华语", "中文歌": "华语", "中文歌曲": "华语",
+	"国语": "华语", "國語": "华语", "汉语": "华语", "漢語": "华语",
+	"普通话": "华语", "普通話": "华语", "mandarin": "华语", "chinese": "华语",
+	"粤语": "粤语", "粵語": "粤语", "粤語": "粤语", "广东话": "粤语", "廣東話": "粤语",
+	"cantonese": "粤语",
+	"英语":        "英语", "英語": "英语", "英文": "英语", "english": "英语",
+	"日语": "日语", "日語": "日语", "日文": "日语", "japanese": "日语",
+	"韩语": "韩语", "韓語": "韩语", "韩文": "韩语", "korean": "韩语",
+	"纯音乐": "纯音乐", "純音樂": "纯音乐",
+	"轻音乐": "轻音乐", "輕音樂": "轻音乐",
+}
+
+// langBuckets 是可以从 category 回退推导的语种桶名（见 deriveLang）。
+// 不含「欧美」「日韩」「无损专区」「车载DJ」等编辑分类：它们无法唯一确定语种。
+var langBuckets = map[string]bool{
+	"华语": true, "粤语": true, "英语": true, "日语": true, "韩语": true,
+	"纯音乐": true, "轻音乐": true,
+}
+
+// langAliasExpansion 保存每个语种桶对应的全部写法（含桶名本身），用于筛选时
+// 兼容库中尚未被归一化的旧数据。
+var langAliasExpansion = func() map[string][]string {
+	out := map[string][]string{}
+	for alias, canonical := range langAliases {
+		out[canonical] = append(out[canonical], alias)
+	}
+	for k := range out {
+		sort.Strings(out[k])
+	}
+	return out
+}()
+
+// NormalizeLang 把语种标签的各种写法折叠到统一桶名；未知取值原样返回
+// （仅去首尾空白、去除内部空白），不猜测语种。
+func NormalizeLang(raw string) string {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return ""
+	}
+	if fields := strings.Fields(t); len(fields) > 1 {
+		t = strings.Join(fields, "")
+	}
+	if canonical, ok := langAliases[t]; ok {
+		return canonical
+	}
+	if canonical, ok := langAliases[strings.ToLower(t)]; ok {
+		return canonical
+	}
+	return t
+}
+
+// deriveLang 计算同步入库时保存的 lang：优先使用 agent 给出的语种（归一化后），
+// 仅当 agent 未给出语种、且 category 本身就是语种桶（如「华语」「粤语」「轻音乐」）
+// 时回退到 category，避免这些曲目在语种分面与 lang 筛选里彻底消失。
+func deriveLang(lang, category string) string {
+	if v := NormalizeLang(lang); v != "" {
+		return v
+	}
+	if v := NormalizeLang(category); langBuckets[v] {
+		return v
+	}
+	return ""
+}
+
+// langQueryValues 把筛选请求里的语种取值展开成「桶名 + 全部同义写法」，
+// 使 lang=华语 也能命中库里尚未归一化的「中文」「国语」等旧数据。
+func langQueryValues(langs []string) []string {
+	seen := make(map[string]bool, len(langs)*2)
+	out := make([]string, 0, len(langs)*2)
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			return
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	for _, raw := range langs {
+		canonical := NormalizeLang(raw)
+		add(canonical)
+		for _, alias := range langAliasExpansion[canonical] {
+			add(alias)
+		}
+	}
+	return out
+}
+
+// 语种维度上的「轻音乐」子桶与「纯音乐」父桶。
+const (
+	pureMusicLang  = "纯音乐"
+	lightMusicLang = "轻音乐"
+	// lightMusicTag 是 music-agent 打在轻音乐曲目上的细分标签（语种仍写纯音乐）。
+	lightMusicTag = "轻音乐"
+)
+
+// langWhereClause 生成语种维度的 WHERE 条件：
+//
+//  1. 入参按同义写法归一后展开成「桶名 + 全部别名」，精确匹配 t.lang（非 LIKE），
+//     不会把其它语种的曲目带出来；
+//  2. 「轻音乐」是「纯音乐」的子桶：按「纯音乐」筛选时一并带出轻音乐；
+//     按「轻音乐」筛选时命中 lang=轻音乐 的历史行，或 lang=纯音乐 且带
+//     「轻音乐」派生标签（track_tags）的曲目——music-agent 的语种仍写纯音乐；
+//  3. 只认 agent 派生的 track_tags，不把用户自建的 user_tags 当作语种证据。
+//
+// 无有效取值时返回空条件（调用方跳过拼接）。
+func langWhereClause(langs []string) (string, []any) {
+	requested := make(map[string]bool, len(langs)+2)
+	for _, raw := range langs {
+		if b := NormalizeLang(raw); b != "" {
+			requested[b] = true
+		}
+	}
+	if len(requested) == 0 {
+		return "", nil
+	}
+	pureRequested := requested[pureMusicLang]
+	if pureRequested {
+		// 轻音乐 ⊆ 纯音乐：按纯音乐筛选时一并带出轻音乐桶。
+		requested[lightMusicLang] = true
+	}
+	buckets := make([]string, 0, len(requested))
+	for b := range requested {
+		buckets = append(buckets, b)
+	}
+	values := langQueryValues(buckets)
+	cond := `t.lang IN (` + placeholders(len(values)) + `)`
+	args := anyArgs(values)
+	if requested[lightMusicLang] && !pureRequested {
+		// 请求只含轻音乐：还要命中「纯音乐 + 轻音乐派生标签」的曲目。
+		pureValues := langQueryValues([]string{pureMusicLang})
+		cond = `(t.lang IN (` + placeholders(len(values)) + `) OR (t.lang IN (` + placeholders(len(pureValues)) + `)
+			AND EXISTS (SELECT 1 FROM track_tags lt WHERE lt.agent_id=t.agent_id AND lt.track_id=t.id AND lt.tag=?)))`
+		args = append(args, anyArgs(pureValues)...)
+		args = append(args, lightMusicTag)
+	}
+	return cond, args
+}
+
 func placeholders(n int) string {
 	if n <= 0 {
 		return ""
@@ -459,8 +610,10 @@ func buildWhere(agentID string, f Filter, exclude string) (string, []any) {
 		args = append(args, anyArgs(f.Categories)...)
 	}
 	if exclude != "lang" && len(f.Langs) > 0 {
-		conds = append(conds, `t.lang IN (`+placeholders(len(f.Langs))+`)`)
-		args = append(args, anyArgs(f.Langs)...)
+		if cond, langArgs := langWhereClause(f.Langs); cond != "" {
+			conds = append(conds, cond)
+			args = append(args, langArgs...)
+		}
 	}
 	if exclude != "ext" && len(f.Exts) > 0 {
 		conds = append(conds, `t.ext IN (`+placeholders(len(f.Exts))+`)`)
@@ -846,7 +999,13 @@ func (s *Store) buildFacets(agentID string, f Filter) (Facets, error) {
 	if out.Categories, err = s.simpleFacets(agentID, f, "category", "category", 100); err != nil {
 		return out, err
 	}
-	if out.Langs, err = s.simpleFacets(agentID, f, "lang", "lang", 100); err != nil {
+	langFacets, err := s.simpleFacets(agentID, f, "lang", "lang", 100)
+	if err != nil {
+		return out, err
+	}
+	out.Langs = foldLangFacets(langFacets, 100)
+	out.Langs, err = s.addLightMusicFacet(agentID, f, out.Langs, 100)
+	if err != nil {
 		return out, err
 	}
 	if out.Exts, err = s.simpleFacets(agentID, f, "ext", "ext", 50); err != nil {
@@ -888,6 +1047,101 @@ func (s *Store) buildFacets(agentID string, f Filter) (Facets, error) {
 	condAll, argsAll := buildWhere(agentID, f, "")
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM tracks t WHERE `+condAll, argsAll...).Scan(&out.Total); err != nil {
 		return out, err
+	}
+	return out, nil
+}
+
+// foldLangFacets 把语种分面里同一语种的不同写法折叠为一个入口（计数相加），
+// 与 langQueryValues 的筛选展开保持一致，避免「华语」「中文」重复出现。
+func foldLangFacets(items []FacetItem, limit int) []FacetItem {
+	counts := make(map[string]int, len(items))
+	order := make([]string, 0, len(items))
+	for _, item := range items {
+		v := NormalizeLang(item.Value)
+		if v == "" {
+			continue
+		}
+		if _, ok := counts[v]; !ok {
+			order = append(order, v)
+		}
+		counts[v] += item.Count
+	}
+	out := make([]FacetItem, 0, len(order))
+	for _, v := range order {
+		out = append(out, FacetItem{Value: v, Count: counts[v]})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return strings.ToLower(out[i].Value) < strings.ToLower(out[j].Value)
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+// addLightMusicFacet 把语种是「纯音乐」但带「轻音乐」派生标签的曲目折算成独立的
+// 「轻音乐」语种分面值（music-agent 的语种判定仍写纯音乐，轻音乐只体现在
+// track_tags 上）。「纯音乐」保持父桶语义，计数包含轻音乐（轻音乐 ⊆ 纯音乐），
+// 以便 APP 的「轻音乐」语种 chip 有可选项，且计数与 lang=轻音乐 的筛选结果一致。
+func (s *Store) addLightMusicFacet(agentID string, f Filter, items []FacetItem, limit int) ([]FacetItem, error) {
+	counts := make(map[string]int, len(items)+2)
+	order := make([]string, 0, len(items)+1)
+	for _, it := range items {
+		v := NormalizeLang(it.Value)
+		if v == "" {
+			continue
+		}
+		if _, ok := counts[v]; !ok {
+			order = append(order, v)
+		}
+		counts[v] += it.Count
+	}
+	directLight := counts[lightMusicLang]
+	if _, ok := counts[pureMusicLang]; !ok && directLight == 0 {
+		// 曲库里没有纯音乐/轻音乐曲目时不必再查。
+		return items, nil
+	}
+	cond, args := buildWhere(agentID, f, "lang")
+	pureValues := langQueryValues([]string{pureMusicLang})
+	qargs := append([]any{}, args...)
+	qargs = append(qargs, anyArgs(pureValues)...)
+	qargs = append(qargs, lightMusicTag)
+	query := `SELECT COUNT(*) FROM tracks t WHERE ` + cond + `
+		AND t.lang IN (` + placeholders(len(pureValues)) + `)
+		AND EXISTS (SELECT 1 FROM track_tags lt WHERE lt.agent_id=t.agent_id AND lt.track_id=t.id AND lt.tag=?)`
+	var tagged int
+	if err := s.db.QueryRow(query, qargs...).Scan(&tagged); err != nil {
+		return nil, err
+	}
+	if tagged == 0 && directLight == 0 {
+		return items, nil
+	}
+	if directLight > 0 {
+		// 历史直接写 lang=轻音乐 的行同样属于纯音乐父桶。
+		if _, ok := counts[pureMusicLang]; !ok {
+			order = append(order, pureMusicLang)
+		}
+		counts[pureMusicLang] += directLight
+	}
+	if _, ok := counts[lightMusicLang]; !ok {
+		order = append(order, lightMusicLang)
+	}
+	counts[lightMusicLang] = directLight + tagged
+	out := make([]FacetItem, 0, len(order))
+	for _, v := range order {
+		out = append(out, FacetItem{Value: v, Count: counts[v]})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return strings.ToLower(out[i].Value) < strings.ToLower(out[j].Value)
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
 }

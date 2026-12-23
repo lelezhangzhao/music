@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -17,8 +18,28 @@ const (
 	LangUnknown   = "未知"
 )
 
+// placeholderLyricsLen 是歌词服务占位/广告文本的最大紧凑长度。
+// 真实歌词里偶尔也会出现「未经许可」「QQ:」等版权/署名行，因此只有整体很短
+// 且命中占位词时才整条丢弃。
+const placeholderLyricsLen = 80
+
 var (
 	rePureMusic = regexp.MustCompile(`(?i)(纯音乐|純音樂|轻音乐|輕音樂|钢琴曲|鋼琴曲|胎教|白噪音|助眠|催眠曲|背景音乐|背景音樂)`)
+
+	// rePureLabel 匹配源站元数据里表示纯音乐的措词。「轻音乐」当作纯音乐的
+	// 一种口径，归入统一的「纯音乐」语种桶，不再新增语种取值。
+	rePureLabel = regexp.MustCompile(`纯音乐|純音樂|轻音乐|輕音樂`)
+
+	// reLyricsJunk 匹配歌词服务用占位/广告文本代替真实歌词的情况，例如
+	// 「此歌曲为没有填词的纯音乐，请您欣赏」「【熊猫无损音乐www.xmwav.net】
+	// 更多打包资源下载」「公众号 音影社」。这类文本不能作为语种证据。
+	reLyricsJunk = regexp.MustCompile(`(?i)` +
+		`没有填词|沒有填詞|此歌曲为|此歌曲為|此音乐为|此音樂為|该歌曲为|該歌曲為|该音乐为|該音樂為|` +
+		`请您欣赏|請您欣賞|请欣赏|請欣賞|打包资源|資源下載|资源下载|公众号|微信公众号|` +
+		`未经许可|未經許可|未经著作权人|未經著作權人|不得翻唱|instrumental`)
+
+	// reLyricsPure 识别占位文本里声称曲目是纯音乐/伴奏的措词。
+	reLyricsPure = regexp.MustCompile(`(?i)纯音乐|純音樂|轻音乐|輕音樂|伴奏|instrumental`)
 
 	explicitLangPatterns = []struct {
 		lang string
@@ -67,7 +88,8 @@ func normalizeLang(raw string) string {
 		return LangKorean
 	case "粤语", "粤語", "广东话":
 		return LangCantonese
-	case "纯音乐":
+	case "纯音乐", "純音樂", "轻音乐", "輕音樂":
+		// 「轻音乐」不是独立语种，归入「纯音乐」桶，保持语种枚举稳定。
 		return LangPure
 	default:
 		return s
@@ -75,6 +97,8 @@ func normalizeLang(raw string) string {
 }
 
 // langFromLyrics detects the language of a lyrics record stored in SQLite.
+// 占位/广告文本（如「此歌曲为没有填词的纯音乐，请您欣赏」）不是真实歌词，
+// 不能作为语种证据：若它声称是纯音乐则返回纯音乐，否则返回空（不参与判定）。
 func langFromLyrics(status, linesJSON string) string {
 	switch strings.TrimSpace(status) {
 	case "instrumental":
@@ -83,23 +107,66 @@ func langFromLyrics(status, linesJSON string) string {
 	default:
 		return ""
 	}
-	if strings.TrimSpace(linesJSON) == "" {
+	text, ok := lyricsText(linesJSON)
+	if !ok {
 		return ""
+	}
+	if isPlaceholderLyrics(text) {
+		if reLyricsPure.MatchString(text) {
+			return LangPure
+		}
+		return ""
+	}
+	return detectScriptLang(text, true)
+}
+
+// lyricsText flattens the stored JSON lines into plain text.
+func lyricsText(linesJSON string) (string, bool) {
+	if strings.TrimSpace(linesJSON) == "" {
+		return "", false
 	}
 	var lines []lyricsLine
 	if err := json.Unmarshal([]byte(linesJSON), &lines); err != nil {
-		return ""
+		return "", false
 	}
 	var b strings.Builder
 	for _, ln := range lines {
 		b.WriteString(ln.Text)
 		b.WriteByte('\n')
 	}
-	return detectScriptLang(b.String(), true)
+	return b.String(), true
+}
+
+// isPlaceholderLyrics reports whether the text is a provider placeholder/promo
+// instead of real lyrics: 短文本且命中占位词。
+func isPlaceholderLyrics(text string) bool {
+	compact := compactText(text)
+	if compact == "" || utf8.RuneCountInString(compact) > placeholderLyricsLen {
+		return false
+	}
+	return reLyricsJunk.MatchString(compact)
+}
+
+// compactText removes whitespace and NUL padding so placeholder checks are not
+// broken by 「此歌曲为 没有填词的纯音乐」 style spacing.
+func compactText(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r == '\x00' || unicode.IsSpace(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// isPureLabel reports whether a category/artist/lang value states pure music.
+func isPureLabel(s string) bool {
+	return s != "" && rePureLabel.MatchString(s)
 }
 
 func isPureMusic(title, artist, album, genre, category string) bool {
-	if strings.Contains(category, "纯音乐") || strings.Contains(artist, "纯音乐") {
+	if isPureLabel(category) || isPureLabel(artist) {
 		return true
 	}
 	for _, s := range []string{title, album, genre} {
@@ -172,11 +239,20 @@ func resolveTrackLang(siteLang, title, artist, album, genre, category, lyricsSta
 		return LangCantonese
 	case LangJapanese, LangKorean:
 		return site
+	case LangPure:
+		// 源站语种列明确标「纯音乐」（Bandari、Secret Garden 等）时信任它，
+		// 不再因为专辑/演奏者里的汉字或拉丁标题被改成华语/英语。
+		return LangPure
 	}
 	// 52ape 等源站会把 K-pop 的中文译名歌曲标成华语（如「如果 - 金泰妍」
 	// 「少年呀 - BIGBANG」）；歌手命中已知韩语艺人时按韩语处理。
 	if detectKoreanArtist(artist) {
 		return LangKorean
+	}
+	// 源站明确标注「英语」且标题是纯拉丁文时尊重源站（如「Big girl -
+	// 尚雯婕」这类中文歌手唱的英文歌），避免被歌手名里的汉字改判成华语。
+	if site == LangEnglish && latinTitle(title) {
+		return LangEnglish
 	}
 	// 弱脚本判定只看标题+歌手：专辑名里出现一个汉字（如 BTS 专辑
 	// "LOVE YOURSELF 承 'Her'"）不应把英文/日韩歌曲洗成华语。
@@ -187,6 +263,15 @@ func resolveTrackLang(siteLang, title, artist, album, genre, category, lyricsSta
 		return site
 	}
 	return LangUnknown
+}
+
+// latinTitle reports whether the title alone reads as English text: 无汉字/
+// 假名/谚文且至少两个拉丁字母。
+func latinTitle(title string) bool {
+	if strings.TrimSpace(title) == "" || containsHan(title) || detectStrongScript(title) != "" {
+		return false
+	}
+	return detectScriptLang(title, false) == LangEnglish
 }
 
 // koreanArtistNameList 记录曲库中常见的韩国歌手/组合（中文译名与拉丁名）。

@@ -12,12 +12,17 @@ Future<TrackFilter?> showFilterSheet(
   BuildContext context, {
   required AppController controller,
   required TrackFilter filter,
+  Facets? initialFacets,
 }) {
   return showModalBottomSheet<TrackFilter>(
     context: context,
     isScrollControlled: true,
     backgroundColor: Colors.transparent,
-    builder: (_) => FilterSheet(controller: controller, initialFilter: filter),
+    builder: (_) => FilterSheet(
+      controller: controller,
+      initialFilter: filter,
+      initialFacets: initialFacets,
+    ),
   );
 }
 
@@ -26,10 +31,14 @@ class FilterSheet extends StatefulWidget {
     super.key,
     required this.controller,
     required this.initialFilter,
+    this.initialFacets,
   });
 
   final AppController controller;
   final TrackFilter initialFilter;
+
+  /// 预置分面数据（测试/离线复用）；不为空时面板先按它渲染再刷新。
+  final Facets? initialFacets;
 
   @override
   State<FilterSheet> createState() => _FilterSheetState();
@@ -49,6 +58,8 @@ class _FilterSheetState extends State<FilterSheet> {
   void initState() {
     super.initState();
     _filter = widget.initialFilter.clone();
+    _facets = widget.initialFacets;
+    _loading = widget.initialFacets == null;
     _loadFacets();
   }
 
@@ -223,12 +234,7 @@ class _FilterSheetState extends State<FilterSheet> {
           selected: _filter.categories,
           dim: 'category',
         ),
-        _section(
-          title: '语种',
-          items: f.langs,
-          selected: _filter.langs,
-          dim: 'lang',
-        ),
+        _buildLangSection(f),
         _section(
           title: '格式',
           items: f.exts,
@@ -256,6 +262,52 @@ class _FilterSheetState extends State<FilterSheet> {
             ),
           ),
       ],
+    );
+  }
+
+  /// 语种分面：按固定语种顺序展示；旧曲库还没有「轻音乐」数据时保留占位置灰。
+  Widget _buildLangSection(Facets f) {
+    if (f.langs.isEmpty) return const SizedBox.shrink();
+    final items = langFacetsForPanel(f.langs);
+    final missing = <String>[
+      for (final item in items)
+        if (!isLangFacetAvailable(item)) item.value,
+    ];
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _SectionTitle(title: '语种', selectedCount: _filter.langs.length),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final item in items)
+                _FacetChip(
+                  label: item.displayLabel,
+                  count: item.count,
+                  selected: _filter.langs.contains(item.value),
+                  // 已选中的旧值（如旧曲库选过的语种）仍可点掉。
+                  enabled: isLangFacetAvailable(item) ||
+                      _filter.langs.contains(item.value),
+                  onTap: () => _toggle(_filter.langs, item.value),
+                ),
+            ],
+          ),
+          if (missing.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              '当前曲库暂无「${missing.join('、')}」数据，曲库更新后可选',
+              style: const TextStyle(
+                fontSize: 11.5,
+                color: AppColors.textSecondary,
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -624,39 +676,49 @@ class _FacetChip extends StatelessWidget {
     required this.onTap,
     this.count,
     this.prefix,
+    this.enabled = true,
   });
 
   final String label;
   final int? count;
   final String? prefix;
   final bool selected;
+
+  /// 不可用时置灰不可点（如旧曲库尚无该语种分面数据）。
+  final bool enabled;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final maxWidth = MediaQuery.of(context).size.width - 90;
+    final active = selected && enabled;
+    final fgColor = active
+        ? AppColors.accent
+        : AppColors.textSecondary.withValues(alpha: enabled ? 1 : 0.45);
     return Material(
-      color: selected
+      color: active
           ? AppColors.accent.withValues(alpha: 0.2)
-          : AppColors.surfaceHigh,
+          : (enabled ? AppColors.surfaceHigh : AppColors.surface),
       borderRadius: BorderRadius.circular(999),
       child: InkWell(
         borderRadius: BorderRadius.circular(999),
-        onTap: onTap,
+        onTap: enabled ? onTap : null,
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(999),
             border: Border.all(
-              color: selected
+              color: active
                   ? AppColors.accent.withValues(alpha: 0.8)
-                  : AppColors.border,
+                  : (enabled
+                      ? AppColors.border
+                      : AppColors.border.withValues(alpha: 0.5)),
             ),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (selected) ...[
+              if (active) ...[
                 const Icon(Icons.check_rounded,
                     size: 13, color: AppColors.accent),
                 const SizedBox(width: 3),
@@ -669,10 +731,8 @@ class _FacetChip extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 12.5,
-                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                    color: selected
-                        ? AppColors.accent
-                        : AppColors.textSecondary,
+                    fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                    color: fgColor,
                   ),
                 ),
               ),
@@ -682,9 +742,10 @@ class _FacetChip extends StatelessWidget {
                   '$count',
                   style: TextStyle(
                     fontSize: 10.5,
-                    color: selected
+                    color: active
                         ? AppColors.accent.withValues(alpha: 0.85)
-                        : AppColors.textSecondary.withValues(alpha: 0.75),
+                        : AppColors.textSecondary
+                            .withValues(alpha: enabled ? 0.75 : 0.35),
                   ),
                 ),
               ],

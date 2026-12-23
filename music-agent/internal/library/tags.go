@@ -11,9 +11,17 @@ const (
 	TagEnglishLearn = "英语学习"
 	TagKidsSong     = "儿歌"
 	TagAudioStory   = "有声故事"
+	TagPureMusic    = "纯音乐"
+	// TagLightMusic 是「纯音乐」下的细分标签：源数据里明写「轻音乐」时额外
+	// 打上，不影响语种（仍归 LangPure）与「纯音乐」标签。
+	TagLightMusic = "轻音乐"
 )
 
 var (
+	// reLightMusic 匹配轻音乐措词（中英文常见写法）。只在已判定为纯音乐的
+	// 曲目上使用，避免把普通流行曲误标。
+	reLightMusic = regexp.MustCompile(`(?i)轻音乐|輕音樂|light\s*music`)
+
 	// reEnglishKids matches explicit English-enlightenment/en-child audio signals.
 	// Keep patterns specific: generic "英文歌"/"英文版" are ordinary pop songs.
 	reEnglishKids = regexp.MustCompile(`(?i)` +
@@ -100,8 +108,13 @@ func deriveTags(title, artist, album, genre, category, lang, rel string) []strin
 	if reCover.MatchString(text) {
 		add("翻唱")
 	}
-	if category == "纯音乐" || lang == "纯音乐" || rePure.MatchString(text) {
-		add("纯音乐")
+	pure := isPureLabel(category) || isPureLabel(lang) || rePure.MatchString(text)
+	if pure {
+		add(TagPureMusic)
+		// 轻音乐是纯音乐下的细分标签，只在源数据明写「轻音乐」时附加。
+		if reLightMusic.MatchString(strings.Join([]string{title, artist, album, genre, category, lang}, " ")) {
+			add(TagLightMusic)
+		}
 	}
 	if reDuet.MatchString(text) {
 		add("合唱")
