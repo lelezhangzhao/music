@@ -114,12 +114,24 @@ class ApiClient implements FavoritesRemote {
     throw ApiException(resp.statusCode, 'bad_response', '服务器返回了无法解析的数据');
   }
 
-  Future<LoginResult> login(String username, String password) async {
+  Future<void> revokeDevice() async {
+    final resp = await _http
+        .post(_uri('/api/v1/auth/logout'), headers: _headers())
+        .timeout(const Duration(seconds: 5));
+    if (resp.statusCode != 204 && resp.statusCode != 401) _throwHttp(resp);
+  }
+
+  Future<LoginResult> login(String username, String password,
+      {bool remember = false}) async {
     final resp = await _http
         .post(
           _uri('/api/v1/auth/login'),
           headers: _headers(json: true),
-          body: jsonEncode({'username': username, 'password': password}),
+          body: jsonEncode({
+            'username': username,
+            'password': password,
+            if (remember) 'remember': true,
+          }),
         )
         .timeout(const Duration(seconds: 15));
     if (resp.statusCode != 200) _throwHttp(resp);

@@ -29,7 +29,7 @@ class AutoStartReceiver : BroadcastReceiver() {
             // SharedPreferences 插件（legacy）把 Dart 侧 key 存为 flutter.<key>。
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val token = prefs.getString(KEY_TOKEN, null)
-            if (token.isNullOrEmpty()) return false
+            if (token.isNullOrEmpty() && !prefs.getBoolean("flutter.device_login", false)) return false
             if (prefs.contains(KEY_KEEPALIVE)) {
                 prefs.getBoolean(KEY_KEEPALIVE, false)
             } else {

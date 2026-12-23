@@ -166,7 +166,7 @@ void main() {
     test('dailyRecommendCacheKey 与 favorites 同风格且按 baseUrl/user 隔离', () {
       expect(
         dailyRecommendCacheKey(_defaultBaseUrl, _defaultUser),
-        'daily_recommend_v1::http://127.0.0.1:8080::alice',
+        'daily_recommend_v2::http://127.0.0.1:8080::alice',
       );
       expect(
         dailyRecommendCacheKey('http://a', 'alice'),

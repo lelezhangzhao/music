@@ -9,7 +9,9 @@ import 'app_controller.dart';
 import 'playback_history.dart';
 
 /// 每日推荐缓存 key 前缀（结构不兼容时升版，旧 key 自然失效）。
-const String kDailyRecommendCachePrefix = 'daily_recommend_v1';
+const String kDailyRecommendCachePrefix = 'daily_recommend_v2';
+
+DateTime dailyBeijingNow() => DateTime.now().toUtc().add(const Duration(hours: 8));
 
 /// 每日推荐默认条数。
 const int kDailyRecommendLimit = 30;
@@ -244,7 +246,7 @@ class DailyRecommendService {
         _user = user,
         _fetch = fetch,
         _profileProvider = profileProvider,
-        _now = now ?? DateTime.now,
+        _now = now ?? dailyBeijingNow,
         _limit = limit;
 
   final SharedPreferences _prefs;
