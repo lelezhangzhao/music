@@ -253,6 +253,25 @@ class PlaybackQueue {
     }
   }
 
+  /// 按当前模式自动播完后将要播放的下一首曲目（用于下一首预缓存）。
+  ///
+  /// - 连续播放：当前曲目后一首；已是末尾返回 null；
+  /// - 随机播放：本轮洗牌顺序中的下一首；轮末返回 null（新一轮首曲尚未确定）；
+  /// - 单曲循环：自动播完仍是当前曲目，返回 null。
+  Track? peekNext() {
+    if (_tracks.isEmpty || _cursor < 0 || _cursor >= _order.length) return null;
+    switch (_mode) {
+      case PlaybackMode.loopOne:
+        return null;
+      case PlaybackMode.sequential:
+      case PlaybackMode.shuffle:
+        if (_cursor + 1 >= _order.length) return null;
+        final index = _order[_cursor + 1];
+        if (index < 0 || index >= _tracks.length) return null;
+        return _tracks[index];
+    }
+  }
+
   /// 按当前模式预取接下来的曲目（用于歌词预加载）。
   List<Track> upcoming({int limit = 8}) {
     if (_tracks.isEmpty || limit <= 0) return <Track>[];

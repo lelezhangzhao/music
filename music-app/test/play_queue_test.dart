@@ -44,6 +44,29 @@ void main() {
     expect(queue.upcoming(limit: 8), isEmpty);
   });
 
+  test('peekNext 按当前模式返回自动播完后的下一首', () {
+    final sequential = PlaybackQueue();
+    sequential.setQueue(_tracks(3), 0);
+    expect(sequential.peekNext()?.id, 't1');
+    sequential.advanceOnComplete();
+    sequential.advanceOnComplete();
+    expect(sequential.peekNext(), isNull);
+
+    final loopOne = PlaybackQueue(mode: PlaybackMode.loopOne);
+    loopOne.setQueue(_tracks(3), 0);
+    expect(loopOne.peekNext(), isNull);
+
+    final shuffle =
+        PlaybackQueue(mode: PlaybackMode.shuffle, random: Random(7));
+    shuffle.setQueue(_tracks(4), 1);
+    expect(shuffle.peekNext()?.id, 't${shuffle.order[1]}');
+    while (shuffle.cursor < shuffle.order.length - 1) {
+      shuffle.advanceOnComplete();
+    }
+    // 轮末下一轮首曲尚未确定，不预取
+    expect(shuffle.peekNext(), isNull);
+  });
+
   test('单曲循环：自动播完返回当前曲，手动切歌仍可换歌', () {
     final queue = PlaybackQueue(mode: PlaybackMode.loopOne);
     queue.setQueue(_tracks(3), 1);

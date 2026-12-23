@@ -1200,6 +1200,166 @@ void main() {
     cache.dispose();
   });
 
+  test('下一首预取：当前曲目缓存完成后才开始，且只多缓存一首', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final cache = IoAudioCache(directory: tmp);
+    await cache.ensureInitialized();
+    final tunnel = _FakeTunnel(
+      List<int>.filled(1200000, 1),
+      contentType: 'audio/mpeg',
+      requestDelay: const Duration(milliseconds: 80),
+    );
+    const current = Track(
+      id: 'cur',
+      title: '当前',
+      artist: '歌手',
+      ext: 'mp3',
+      size: 1200000,
+      duration: 300,
+    );
+    const next = Track(
+      id: 'next',
+      title: '下一首',
+      artist: '歌手',
+      ext: 'mp3',
+      size: 1200000,
+      duration: 300,
+    );
+    const other = Track(
+      id: 'other',
+      title: '再下一首',
+      artist: '歌手',
+      ext: 'mp3',
+      size: 1200000,
+      duration: 300,
+    );
+
+    cache.setNowPlaying('cur');
+    cache.recordPlayback(current, () async => tunnel);
+    await _waitFor(() => tunnel.requestHeaders.isNotEmpty);
+    await cache.prefetchUpcoming([next, other], () async => tunnel);
+
+    await _waitFor(() =>
+        cache.hasVariant('cur', cacheVariantOrig) &&
+        cache.hasVariant('next', cacheVariantOrig));
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+
+    final lastCur = tunnel.paths.lastIndexWhere((p) => p == '/stream/cur');
+    final firstNext = tunnel.paths.indexWhere((p) => p == '/stream/next');
+    expect(lastCur, greaterThanOrEqualTo(0));
+    expect(firstNext, greaterThan(lastCur));
+    expect(tunnel.paths.where((p) => p == '/stream/other'), isEmpty);
+    expect(cache.hasVariant('other', cacheVariantOrig), isFalse);
+    expect(cache.stats.trackCount, 2);
+    cache.dispose();
+  });
+
+  test('快速切歌：取消旧曲目在途缓存，优先缓存新当前曲目', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final cache = IoAudioCache(directory: tmp);
+    await cache.ensureInitialized();
+    final tunnel = _FakeTunnel(
+      List<int>.filled(1200000, 1),
+      contentType: 'audio/mpeg',
+      requestDelay: const Duration(milliseconds: 100),
+    );
+    const trackA = Track(
+      id: 'a',
+      title: '甲',
+      artist: '歌手',
+      ext: 'mp3',
+      size: 1200000,
+      duration: 300,
+    );
+    const trackB = Track(
+      id: 'b',
+      title: '乙',
+      artist: '歌手',
+      ext: 'mp3',
+      size: 1200000,
+      duration: 300,
+    );
+
+    cache.setNowPlaying('a');
+    cache.recordPlayback(trackA, () async => tunnel);
+    await _waitFor(() => tunnel.requestHeaders.isNotEmpty);
+    // 用户切到 B：A 的在途下载应在分片边界中止，优先缓存 B
+    cache.setNowPlaying('b');
+    cache.recordPlayback(trackB, () async => tunnel);
+    await _waitFor(() => cache.hasVariant('b', cacheVariantOrig));
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+
+    expect(cache.hasVariant('a', cacheVariantOrig), isFalse);
+    expect(tunnel.paths.where((p) => p == '/stream/a').length, 1);
+    expect(tunnel.paths.where((p) => p == '/stream/b').length, 3);
+    cache.dispose();
+  });
+
+  test('预取中的曲目变为当前曲目：不重复下载，后续只预取新的下一首', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    final cache = IoAudioCache(directory: tmp);
+    await cache.ensureInitialized();
+    final tunnel = _FakeTunnel(
+      List<int>.filled(1200000, 1),
+      contentType: 'audio/mpeg',
+      requestDelay: const Duration(milliseconds: 80),
+    );
+    const trackA = Track(
+      id: 'a',
+      title: '甲',
+      artist: '歌手',
+      ext: 'mp3',
+      size: 1200000,
+      duration: 300,
+    );
+    const trackB = Track(
+      id: 'b',
+      title: '乙',
+      artist: '歌手',
+      ext: 'mp3',
+      size: 1200000,
+      duration: 300,
+    );
+
+    await cache.prefetchUpcoming([trackA], () async => tunnel);
+    await _waitFor(() => tunnel.requestHeaders.isNotEmpty);
+    // A 在预取下载中变为当前曲目，同时下一首变为 B
+    cache.setNowPlaying('a');
+    cache.recordPlayback(trackA, () async => tunnel);
+    await cache.prefetchUpcoming([trackB], () async => tunnel);
+    await _waitFor(() =>
+        cache.hasVariant('a', cacheVariantOrig) &&
+        cache.hasVariant('b', cacheVariantOrig));
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+
+    final aCount = tunnel.paths.where((p) => p == '/stream/a').length;
+    final lastA = tunnel.paths.lastIndexWhere((p) => p == '/stream/a');
+    final firstB = tunnel.paths.indexWhere((p) => p == '/stream/b');
+    // 1200000 字节按 256KB 预取分片共 5 片，切歌后未重新下载
+    expect(aCount, 5);
+    expect(firstB, greaterThan(lastA));
+    expect(cache.stats.trackCount, 2);
+    cache.dispose();
+  });
+
   test('非收藏轻曲目：直接缓存原文件，不请求 128K 转码', () async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final tmp = await Directory.systemTemp.createTemp('audio_cache_test_');

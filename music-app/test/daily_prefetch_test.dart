@@ -30,35 +30,31 @@ void main() {
     });
   });
 
-  group('DailyPrefetchCoordinator', () {
-    late DateTime current;
+  group('NextTrackPrefetchCoordinator', () {
     late _FakeAudioCache cache;
 
     setUp(() {
-      current = now;
       cache = _FakeAudioCache();
     });
 
-    DailyPrefetchCoordinator buildCoordinator({
+    NextTrackPrefetchCoordinator buildCoordinator({
       bool enabled = true,
       Duration debounce = const Duration(milliseconds: 20),
     }) =>
-        DailyPrefetchCoordinator(
+        NextTrackPrefetchCoordinator(
           cache: cache,
           isEnabled: () => enabled,
-          now: () => current,
           debounce: debounce,
         );
 
-    test('防抖后为下一首调度预取，连续调用只触发一次', () async {
+    test('防抖后为下一首调度预取，连续调用只触发一次且最多传一首', () async {
       final coordinator = buildCoordinator();
       addTearDown(coordinator.dispose);
       Future<TunnelClient?> provider() async => null;
 
       for (var i = 0; i < 3; i++) {
         coordinator.schedule(
-          queueSource: dailyQueueSource('2026-12-21'),
-          upcomingProvider: () => const <Track>[trackB],
+          upcomingProvider: () => const <Track>[trackB, trackA],
           isPlaying: () => true,
           tunnelProvider: provider,
         );
@@ -71,40 +67,31 @@ void main() {
       expect(cache.clearCalls, 0);
     });
 
-    test('非当日或非每日推荐来源立即清理预取', () async {
-      final coordinator = buildCoordinator();
+    test('任意队列来源都触发预取，不再限制每日推荐', () async {
+      final coordinator = buildCoordinator(
+        debounce: const Duration(milliseconds: 10),
+      );
       addTearDown(coordinator.dispose);
 
       coordinator.schedule(
-        queueSource: 'favorites',
         upcomingProvider: () => const <Track>[trackB],
         isPlaying: () => true,
         tunnelProvider: () async => null,
       );
-      expect(cache.clearCalls, 1);
-
-      coordinator.schedule(
-        queueSource: dailyQueueSource('2026-12-20'),
-        upcomingProvider: () => const <Track>[trackB],
-        isPlaying: () => true,
-        tunnelProvider: () async => null,
-      );
-      expect(cache.clearCalls, 2);
-
       await Future<void>.delayed(const Duration(milliseconds: 60));
-      expect(cache.prefetchCalls, 0);
+      expect(cache.prefetchCalls, 1);
+      expect(cache.lastTracks, <Track>[trackB]);
+      expect(cache.clearCalls, 0);
     });
 
-    test('开关关闭、暂停或已跨天时不触发并清理预取', () async {
+    test('开关关闭、暂停或没有下一首时不触发并清理预取', () async {
       var enabled = false;
-      final disabled = DailyPrefetchCoordinator(
+      final disabled = NextTrackPrefetchCoordinator(
         cache: cache,
         isEnabled: () => enabled,
-        now: () => current,
         debounce: const Duration(milliseconds: 10),
       );
       disabled.schedule(
-        queueSource: dailyQueueSource('2026-12-21'),
         upcomingProvider: () => const <Track>[trackB],
         isPlaying: () => true,
         tunnelProvider: () async => null,
@@ -117,10 +104,9 @@ void main() {
       enabled = true;
       var playing = true;
       var upcoming = const <Track>[trackB];
-      final coordinator = DailyPrefetchCoordinator(
+      final coordinator = NextTrackPrefetchCoordinator(
         cache: cache,
         isEnabled: () => enabled,
-        now: () => current,
         debounce: const Duration(milliseconds: 10),
       );
       addTearDown(coordinator.dispose);
@@ -128,41 +114,26 @@ void main() {
       // 防抖窗口内暂停
       playing = false;
       coordinator.schedule(
-        queueSource: dailyQueueSource('2026-12-21'),
         upcomingProvider: () => upcoming,
         isPlaying: () => playing,
         tunnelProvider: () async => null,
       );
       await Future<void>.delayed(const Duration(milliseconds: 40));
       expect(cache.prefetchCalls, 0);
+      // 1 次开关关闭清理 + 1 次 disabled.dispose 清理 + 1 次暂停清理
       expect(cache.clearCalls, 3);
 
-      // 防抖窗口内跨天
+      // 下一首为空
       playing = true;
+      upcoming = const <Track>[];
       coordinator.schedule(
-        queueSource: dailyQueueSource('2026-12-21'),
         upcomingProvider: () => upcoming,
         isPlaying: () => playing,
         tunnelProvider: () async => null,
       );
-      current = DateTime(2026, 12, 22, 0, 0, 1);
       await Future<void>.delayed(const Duration(milliseconds: 40));
       expect(cache.prefetchCalls, 0);
       expect(cache.clearCalls, 4);
-
-      // 下一首为空
-      current = DateTime(2026, 12, 21, 23, 59, 0);
-      // 注意 now 为 23:59 仍属 12-21 当日
-      upcoming = const <Track>[];
-      coordinator.schedule(
-        queueSource: dailyQueueSource('2026-12-21'),
-        upcomingProvider: () => upcoming,
-        isPlaying: () => playing,
-        tunnelProvider: () async => null,
-      );
-      await Future<void>.delayed(const Duration(milliseconds: 40));
-      expect(cache.prefetchCalls, 0);
-      expect(cache.clearCalls, 5);
     });
 
     test('cancel 与 dispose 阻止待触发的预取', () async {
@@ -170,7 +141,6 @@ void main() {
         debounce: const Duration(milliseconds: 10),
       );
       coordinator.schedule(
-        queueSource: dailyQueueSource('2026-12-21'),
         upcomingProvider: () => const <Track>[trackA, trackB],
         isPlaying: () => true,
         tunnelProvider: () async => null,
@@ -181,7 +151,6 @@ void main() {
       expect(cache.prefetchCalls, 0);
 
       coordinator.schedule(
-        queueSource: dailyQueueSource('2026-12-21'),
         upcomingProvider: () => const <Track>[trackA],
         isPlaying: () => true,
         tunnelProvider: () async => null,
@@ -192,7 +161,6 @@ void main() {
       expect(cache.prefetchCalls, 0);
 
       coordinator.schedule(
-        queueSource: dailyQueueSource('2026-12-21'),
         upcomingProvider: () => const <Track>[trackA],
         isPlaying: () => true,
         tunnelProvider: () async => null,
@@ -200,7 +168,6 @@ void main() {
       coordinator.dispose();
       expect(cache.clearCalls, 2);
       coordinator.schedule(
-        queueSource: dailyQueueSource('2026-12-21'),
         upcomingProvider: () => const <Track>[trackA],
         isPlaying: () => true,
         tunnelProvider: () async => null,
