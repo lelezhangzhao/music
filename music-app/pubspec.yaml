@@ -1,7 +1,7 @@
 name: music_app
 description: "本地曲库 P2P 直连音乐客户端（Android / iOS / Windows / Web）"
 publish_to: 'none'
-version: 0.2.32+34
+version: 0.2.35+37
 
 environment:
   sdk: ^3.5.0
@@ -18,6 +18,7 @@ dependencies:
   http: ^1.2.2
   path_provider: ^2.1.5
   shared_preferences: ^2.3.2
+  flutter_secure_storage: ^10.0.0
   web: ^1.0.0
   material_ui: ^1.14.0
 

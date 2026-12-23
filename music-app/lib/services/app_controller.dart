@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../cache/audio_cache.dart';
@@ -151,8 +152,16 @@ class AppController extends ChangeNotifier {
     streamPolicy ??= StreamPolicy();
     playbackHistory ??= PlaybackHistory(prefs: _prefs);
     final savedServer = _prefs?.getString('server_url');
-    final savedToken = _prefs?.getString('token');
     final savedUser = _prefs?.getString('username');
+    var savedToken = _prefs?.getString('token');
+    if (_prefs?.getBool('device_login') == true &&
+        savedServer != null && savedUser != null) {
+      try {
+        savedToken = await _storage.read(key: _deviceKey(savedServer, savedUser));
+      } catch (_) {
+        savedToken = null;
+      }
+    }
     if (savedServer != null &&
         savedServer.isNotEmpty &&
         savedToken != null &&
@@ -179,7 +188,7 @@ class AppController extends ChangeNotifier {
     } on ApiException catch (e) {
       if (e.status != 401) return;
       if (_disposed || api != client) return; // 会话已切换/退出，忽略旧校验结果
-      await _prefs?.remove('token');
+      await _forgetLogin();
       if (_disposed || api != client) return;
       powerampKeepAlive = false;
       await setStreamKeepAliveEnabled(false);
@@ -197,10 +206,19 @@ class AppController extends ChangeNotifier {
   }) async {
     final client = ApiClient(serverUrl);
     try {
-      final result = await client.login(username.trim(), password);
+      final remember = !kIsWeb && defaultTargetPlatform == TargetPlatform.android &&
+          client.baseUrl.startsWith('https://');
+      final result = await client.login(username.trim(), password, remember: remember);
       client.token = result.token;
+      final persistent = remember && result.token.startsWith('device_');
+      if (persistent) {
+        await _storage.write(key: _deviceKey(client.baseUrl, username.trim()), value: result.token);
+        await _prefs?.remove('token');
+      } else {
+        await _prefs?.setString('token', result.token);
+      }
+      await _prefs?.setBool('device_login', persistent);
       await _prefs?.setString('server_url', client.baseUrl);
-      await _prefs?.setString('token', result.token);
       await _prefs?.setString('username', username.trim());
       await _activate(client, username.trim());
     } catch (e) {
@@ -209,8 +227,27 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> logout() async {
+  static const _storage = FlutterSecureStorage();
+  String _deviceKey(String url, String user) =>
+      'device_${base64Url.encode(utf8.encode(jsonEncode([url, user])))}';
+
+  Future<void> _forgetLogin() async {
     await _prefs?.remove('token');
+    if (_prefs?.getBool('device_login') == true) {
+      await _prefs?.remove('device_login');
+      await _storage.delete(key: _deviceKey(_prefs!.getString('server_url')!, _prefs!.getString('username')!));
+    }
+  }
+
+  Future<void> logout() async {
+    if (api?.token?.startsWith('device_') == true) {
+      try {
+        await api!.revokeDevice();
+      } catch (_) {
+        // 离线时仍应清除本机凭证。
+      }
+    }
+    await _forgetLogin();
     await setStreamKeepAliveEnabled(false);
     await _disposeSession();
     _notify();

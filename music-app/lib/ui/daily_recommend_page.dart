@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -30,7 +32,34 @@ class DailyRecommendPage extends StatefulWidget {
   State<DailyRecommendPage> createState() => _DailyRecommendPageState();
 }
 
-class _DailyRecommendPageState extends State<DailyRecommendPage> {
+class _DailyRecommendPageState extends State<DailyRecommendPage>
+    with WidgetsBindingObserver {
+  Timer? _midnight;
+  String _day = dailyDateKey(dailyBeijingNow());
+
+  void _checkDay() {
+    final now = dailyBeijingNow();
+    final tomorrow = DateTime.utc(now.year, now.month, now.day + 1);
+    _midnight?.cancel();
+    _midnight = Timer(tomorrow.difference(now), _checkDay);
+    if (_day != dailyDateKey(now) && !_loading) {
+      _day = dailyDateKey(now);
+      _load();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _checkDay();
+  }
+
+  @override
+  void dispose() {
+    _midnight?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
   DailyRecommendService? _service;
   bool _loading = false;
   String? _error;
@@ -39,6 +68,8 @@ class _DailyRecommendPageState extends State<DailyRecommendPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _checkDay();
     if (widget.loader != null) {
       _load();
       return;
@@ -85,6 +116,8 @@ class _DailyRecommendPageState extends State<DailyRecommendPage> {
         _error = e.toString();
         _loading = false;
       });
+    } finally {
+      if (mounted && _day != dailyDateKey(dailyBeijingNow())) _checkDay();
     }
   }
 
