@@ -405,7 +405,9 @@ def get_share_download_links(s, pwd_id, stoken, files_chunk):
         code = j.get("code")
         if code == 23018:
             time.sleep(5)
-        raise RetryableError("获取直链失败 code=%s msg=%s" % (code, j.get("message")))
+        err = RetryableError("获取直链失败 code=%s msg=%s" % (code, j.get("message")))
+        err.code = code
+        raise err
     res = {}
     data = j.get("data") or []
     for idx, it in enumerate(data):
@@ -520,22 +522,46 @@ def download_share(s, rid, pwd_id, stoken, files, target_fid, dest_dir, single_b
     total_bytes = 0
     multi = len(files) > 1
     if DIRECT_MODE[0]:
-        for i in range(0, len(files), SAVE_BATCH):
-            chunk = files[i:i + SAVE_BATCH]
-            links = get_share_download_links(s, pwd_id, stoken, chunk)
-            for idx, orig in enumerate(chunk):
+        # 已完整下载的文件（大小与分享一致）直接跳过，只对剩余文件取直链
+        pending = []
+        skipped = 0
+        for orig in files:
+            if multi:
+                path = os.path.join(dest_dir, str(rid), sanitize_filename(orig["rel"]))
+            else:
+                path = os.path.join(dest_dir, "%s_%s" % (rid, sanitize_filename(orig["name"])))
+            exp = int(orig.get("size") or 0)
+            if exp > 0 and os.path.isfile(path) and os.path.getsize(path) == exp:
+                skipped += 1
+                total_bytes += exp
+                local_files.append(os.path.relpath(path, dest_dir))
+            else:
+                pending.append((orig, path))
+        if skipped:
+            log("id=%s 已有 %d/%d 个文件完整，跳过并续传剩余 %d 个" % (rid, skipped, len(files), len(pending)))
+        for i in range(0, len(pending), SAVE_BATCH):
+            item_chunk = pending[i:i + SAVE_BATCH]
+            chunk = [p[0] for p in item_chunk]
+            for tries in range(4):
+                try:
+                    links = get_share_download_links(s, pwd_id, stoken, chunk)
+                    break
+                except RetryableError as e:
+                    if getattr(e, "code", None) != 41016 or tries == 3:
+                        raise
+                    log("id=%s stoken过期(code=41016)，刷新后重试(第%d次)" % (rid, tries + 1))
+                    t = api_post(s, H_TOKEN, {"pwd_id": pwd_id, "passcode": ""})
+                    if t.get("code") != 0:
+                        raise RetryableError("刷新stoken失败 code=%s msg=%s" % (t.get("code"), t.get("message")))
+                    stoken = (t.get("data") or {}).get("stoken") or ""
+                    time.sleep(1.0)
+            for orig, path in item_chunk:
                 info = links.get(orig["fid"]) or links.get((orig["fid"] or ""))
                 if not info:
                     raise RetryableError("未获取到直链 fid=%s" % orig["fid"])
                 dl_url = info.get("download_url") or info.get("downloadUrl")
                 if not dl_url:
                     raise RetryableError("直链为空 fid=%s" % orig["fid"])
-                fname = sanitize_filename(orig["name"])
-                if multi:
-                    rel = sanitize_filename(orig["rel"])
-                    path = os.path.join(dest_dir, str(rid), rel)
-                else:
-                    path = os.path.join(dest_dir, "%s_%s" % (rid, fname))
                 size = download_one(s, dl_url, path)
                 total_bytes += size
                 local_files.append(os.path.relpath(path, dest_dir))
