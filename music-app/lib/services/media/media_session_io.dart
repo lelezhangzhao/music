@@ -33,17 +33,37 @@ Future<MediaSessionHandle?> initMediaSession() async {
 
 /// 曲库暂无专辑封面，把 App logo 复制为本地文件作为通知栏封面兜底
 /// （audio_service 的 artUri 需要 file:// 等真实 URI，不能直接读 Flutter asset）。
+/// 文件名带资源内容指纹，升级更换 Logo 后 URI 随之变化，避免系统媒体卡片复用旧缓存。
 Future<Uri?> _prepareArtUri() async {
   try {
     final dir = await getTemporaryDirectory();
-    final file = File('${dir.path}/notif_art/logo.png');
+    final artDir = Directory('${dir.path}/notif_art');
+    final data = await rootBundle.load('assets/logo.png');
+    final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+    final file = File('${artDir.path}/logo_${_logoFingerprint(bytes)}.png');
     if (!await file.exists()) {
-      await file.parent.create(recursive: true);
-      final data = await rootBundle.load('assets/logo.png');
-      await file.writeAsBytes(data.buffer.asUint8List(), flush: true);
+      await artDir.create(recursive: true);
+      await file.writeAsBytes(bytes, flush: true);
+    }
+    // 清理旧版本留下的缓存图标
+    await for (final entity in artDir.list()) {
+      if (entity is File && entity.path != file.path) {
+        try {
+          await entity.delete();
+        } catch (_) {}
+      }
     }
     return Uri.file(file.path);
   } catch (_) {
     return null;
   }
+}
+
+String _logoFingerprint(List<int> bytes) {
+  var hash = 0x811c9dc5;
+  for (final byte in bytes) {
+    hash ^= byte & 0xff;
+    hash = (hash * 0x01000193) & 0xffffffff;
+  }
+  return hash.toRadixString(16).padLeft(8, '0');
 }
