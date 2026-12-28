@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,7 +22,11 @@ func writeFakeFFmpeg(t *testing.T, sleepSec string) (string, string) {
 for last; do :; done
 if [ -n "$FAKE_FFMPEG_COUNT" ]; then echo x >> "$FAKE_FFMPEG_COUNT"; fi
 if [ -n "$FAKE_FFMPEG_SLEEP" ]; then sleep "$FAKE_FFMPEG_SLEEP"; fi
-printf 'FAKE_MP3_PAYLOAD_0123456789' > "$last"
+if [ "$last" = "pipe:1" ]; then
+  printf 'FAKE_MP3_PAYLOAD_0123456789'
+else
+  printf 'FAKE_MP3_PAYLOAD_0123456789' > "$last"
+fi
 `
 	path := filepath.Join(dir, "ffmpeg")
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
@@ -366,5 +371,90 @@ func TestUnknownProfile(t *testing.T) {
 	res, err := svc.Ensure(context.Background(), track.ID, "bogus", true)
 	if err == nil || res.State != StateFailed {
 		t.Fatalf("Ensure bogus = (%+v, %v), want failed", res, err)
+	}
+}
+
+func TestOpenLowStreamPersistsCache(t *testing.T) {
+	ffmpeg, _ := writeFakeFFmpeg(t, "0")
+	lib, track, _ := newTestLibrary(t)
+	svc := newTestService(t, lib, ffmpeg, nil)
+	if _, ok := svc.LookupLow(track); ok {
+		t.Fatal("low variant should not be cached yet")
+	}
+	_, absPath, err := lib.Open(track.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := svc.OpenLowStream(context.Background(), track, absPath)
+	if err != nil {
+		t.Fatalf("OpenLowStream: %v", err)
+	}
+	data, err := io.ReadAll(stream)
+	if err != nil {
+		t.Fatalf("read stream: %v", err)
+	}
+	_ = stream.Close()
+	if string(data) != "FAKE_MP3_PAYLOAD_0123456789" {
+		t.Fatalf("streamed = %q", data)
+	}
+	res, ok := svc.LookupLow(track)
+	if !ok {
+		t.Fatal("low variant should be cached after stream completes")
+	}
+	st, err := os.Stat(res.Path)
+	if err != nil || st.Size() != int64(len(data)) {
+		t.Fatalf("cached file stat = (%v, %v), want size %d", st, err, len(data))
+	}
+}
+
+func TestEnsureWaitsForStreamingTranscode(t *testing.T) {
+	ffmpeg, _ := writeFakeFFmpeg(t, "0.3")
+	lib, track, _ := newTestLibrary(t)
+	svc := newTestService(t, lib, ffmpeg, nil)
+	_, absPath, err := lib.Open(track.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := svc.OpenLowStream(context.Background(), track, absPath)
+	if err != nil {
+		t.Fatalf("OpenLowStream: %v", err)
+	}
+	done := make(chan Result, 1)
+	go func() {
+		res, _ := svc.Ensure(context.Background(), track.ID, ProfileLow, true)
+		done <- res
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if _, err := io.ReadAll(stream); err != nil {
+		t.Fatalf("read stream: %v", err)
+	}
+	_ = stream.Close()
+	res := <-done
+	if res.State != StateReady || res.Path == "" {
+		t.Fatalf("Ensure joined streaming = %+v, want ready with cache path", res)
+	}
+}
+
+func TestOpenLowStreamCancelDiscardsCache(t *testing.T) {
+	ffmpeg, _ := writeFakeFFmpeg(t, "0.2")
+	lib, track, _ := newTestLibrary(t)
+	svc := newTestService(t, lib, ffmpeg, nil)
+	_, absPath, err := lib.Open(track.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := svc.OpenLowStream(context.Background(), track, absPath)
+	if err != nil {
+		t.Fatalf("OpenLowStream: %v", err)
+	}
+	_ = stream.Close()
+	if _, ok := svc.LookupLow(track); ok {
+		t.Fatal("cancelled stream must not leave a cached low variant")
+	}
+	entries, _ := os.ReadDir(svc.Dir())
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("leftover temp file %q", e.Name())
+		}
 	}
 }

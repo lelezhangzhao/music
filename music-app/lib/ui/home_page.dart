@@ -160,6 +160,10 @@ class _HomePageState extends State<HomePage>
     }
     // 从系统授权页返回后重新检测缓存目录（内部存储/Music/yue）。
     if (state == AppLifecycleState.resumed) {
+      // 回到前台时确认隧道仍然可用：长时间后台后连接可能已失效，
+      // 提前探测并在失效时重建，避免首次点播放卡在上游超时。
+      final connection = widget.controller.connection;
+      if (connection != null) unawaited(connection.checkAlive());
       widget.controller.audioCache?.reloadLocation();
       // 回到前台时静默刷新 Poweramp 播放列表（5 分钟内节流，失败可见）
       unawaited(widget.controller.refreshPowerampPlaylistIfEnabled());

@@ -4,7 +4,7 @@ import 'dart:async';
 class PlaybackFader {
   PlaybackFader({
     required this.applyVolume,
-    this.fadeInDuration = const Duration(milliseconds: 300),
+    this.fadeInDuration = const Duration(milliseconds: 120),
     this.fadeOutDuration = const Duration(milliseconds: 250),
     this.tick = const Duration(milliseconds: 20),
   });

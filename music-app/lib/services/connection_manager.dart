@@ -98,6 +98,36 @@ class ConnectionManager extends ChangeNotifier {
     return isConnected ? _tunnel : null;
   }
 
+  /// 探测隧道是否仍然可用（回到前台/开始播放前调用）。
+  ///
+  /// 已连接时发送一个轻量请求确认链路真的通；若超时或失败则视为断链并立即
+  /// 重建，避免请求卡到上游超时。未连接时立即重连（重置退避等待）。
+  Future<bool> checkAlive({Duration timeout = const Duration(seconds: 2)}) async {
+    if (_disposed) return false;
+    if (!isConnected) {
+      unawaited(reconnectNow());
+      return false;
+    }
+    final tunnel = _tunnel;
+    if (tunnel == null || tunnel.isClosed) {
+      final connection = _connection;
+      if (connection != null) _handleConnectionLost(connection);
+      return false;
+    }
+    try {
+      final resp = await tunnel
+          .request('GET', '/transcode/status')
+          .timeout(timeout);
+      resp.cancel();
+      return true;
+    } catch (_) {
+      if (_disposed) return false;
+      final connection = _connection;
+      if (connection != null) _handleConnectionLost(connection);
+      return false;
+    }
+  }
+
   Future<void> _doConnect() async {
     if (_disposed) return;
     _retryTimer?.cancel();

@@ -322,8 +322,15 @@ class IoStreamProxy implements StreamProxy {
 
       try {
         var pendingBytes = 0;
+        // 未知长度（分块传输，例如 Agent 边转码边传输）时逐块刷新，
+        // 让播放器尽早拿到首批数据，不等缓冲区攒满。
+        final streaming = response.contentLength < 0;
         await for (final Uint8List chunk in upstream.body) {
           response.add(chunk);
+          if (streaming) {
+            await response.flush();
+            continue;
+          }
           pendingBytes += chunk.length;
           if (pendingBytes > 128 * 1024) {
             await response.flush();
