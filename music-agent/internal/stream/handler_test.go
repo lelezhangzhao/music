@@ -1,12 +1,14 @@
 package stream
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"music-agent/internal/library"
 	"music-agent/internal/transcode"
@@ -76,7 +78,7 @@ func newStreamEnv(t *testing.T, ffmpegScript string) *streamEnv {
 	}
 }
 
-const okFFmpegScript = "#!/bin/sh\nfor last; do :; done\nprintf 'LOWMP3DATA_0123456789' > \"$last\"\n"
+const okFFmpegScript = "#!/bin/sh\nfor last; do :; done\nif [ \"$last\" = \"pipe:1\" ]; then\n  printf 'LOWMP3DATA_0123456789'\nelse\n  printf 'LOWMP3DATA_0123456789' > \"$last\"\nfi\n"
 const failFFmpegScript = "#!/bin/sh\nexit 1\n"
 
 func doRequest(h http.Handler, method, target string, headers map[string]string) *httptest.ResponseRecorder {
@@ -87,6 +89,70 @@ func doRequest(h http.Handler, method, target string, headers map[string]string)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
+}
+
+func TestStreamLowStreamsWhileTranscoding(t *testing.T) {
+	const script = "#!/bin/sh\nfor last; do :; done\nif [ \"$last\" = \"pipe:1\" ]; then\n  printf 'FIRSTCHUNK'\n  sleep 1\n  printf 'LASTCHUNK'\nelse\n  printf 'FIRSTCHUNKLASTCHUNK' > \"$last\"\nfi\n"
+	env := newStreamEnv(t, script)
+	srv := httptest.NewServer(env.handler)
+	defer srv.Close()
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/stream/"+env.flacID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Stream-Mode", "relay")
+	req.Header.Set("X-Stream-Quality", "low")
+	start := time.Now()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("code = %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("X-Stream-Variant"); got != "low" {
+		t.Fatalf("variant = %q, want low", got)
+	}
+	if got := resp.Header.Get("Content-Length"); got != "" {
+		t.Fatalf("streaming low should not set Content-Length, got %q", got)
+	}
+
+	first := make([]byte, len("FIRSTCHUNK"))
+	if _, err := io.ReadFull(resp.Body, first); err != nil {
+		t.Fatal(err)
+	}
+	firstAt := time.Since(start)
+	if string(first) != "FIRSTCHUNK" {
+		t.Fatalf("first chunk = %q", first)
+	}
+	if firstAt > 700*time.Millisecond {
+		t.Fatalf("first chunk arrived after %v, want before transcode finished", firstAt)
+	}
+	rest, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rest) != "LASTCHUNK" {
+		t.Fatalf("rest = %q", rest)
+	}
+	if total := time.Since(start); total < 900*time.Millisecond {
+		t.Fatalf("total %v should include transcode time", total)
+	}
+
+	// 转码完成后已落盘：后续 Range 请求命中缓存并返回精确总长度。
+	rec := doRequest(env.handler, http.MethodGet, "/stream/"+env.flacID, map[string]string{
+		"X-Stream-Mode":    "relay",
+		"X-Stream-Quality": "low",
+		"Range":            "bytes=0-4",
+	})
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("range code = %d, want 206", rec.Code)
+	}
+	if rec.Body.String() != "FIRST" {
+		t.Fatalf("range body = %q, want FIRST", rec.Body.String())
+	}
 }
 
 func TestStreamOrigDefault(t *testing.T) {

@@ -98,7 +98,12 @@ class IoAudioCache extends AudioCache {
   bool _external = false;
   bool _needsPermission = false;
   Future<void>? _reloadFuture;
+
+  /// 索引读入完成（可查询/命中缓存）；启动对账与清理仍可在后台继续。
   final Completer<void> _readyCompleter = Completer<void>();
+
+  /// 完整初始化（索引 + 对账 + 清理）结束。
+  final Completer<void> _initCompleter = Completer<void>();
 
   int _limitBytes = defaultCacheLimitBytes;
   int _usedBytes = 0;
@@ -173,9 +178,9 @@ class IoAudioCache extends AudioCache {
   /// 初始化：读取索引、校正文件、执行一次超限清理。
   @override
   Future<void> ensureInitialized() async {
-    if (_readyCompleter.isCompleted) return;
+    if (_initCompleter.isCompleted) return;
     if (_initializing) {
-      await _readyCompleter.future;
+      await _initCompleter.future;
       return;
     }
     _initializing = true;
@@ -206,6 +211,7 @@ class IoAudioCache extends AudioCache {
     } finally {
       _initializing = false;
       if (!_readyCompleter.isCompleted) _readyCompleter.complete();
+      if (!_initCompleter.isCompleted) _initCompleter.complete();
       _notify();
     }
   }
@@ -284,6 +290,9 @@ class IoAudioCache extends AudioCache {
     _supported = true;
 
     await _loadIndex();
+    // 索引读入后立即可查询/命中；逐个文件的启动对账与超限清理放到后台继续，
+    // 避免缓存文件多时阻塞起播判断。
+    if (!_readyCompleter.isCompleted) _readyCompleter.complete();
     await _reconcile();
     await _enforceInternal();
     if (!initial &&

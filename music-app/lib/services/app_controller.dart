@@ -321,6 +321,28 @@ class AppController extends ChangeNotifier {
     _bluetoothCoordinator = bluetoothCoordinator;
     unawaited(bluetoothCoordinator.start());
     unawaited(manager.connect());
+    // 建链完成后立即预热转码能力探测，避免首次点播放时串行等待探测。
+    var probingTranscode = false;
+    void warmTranscodeProbe() {
+      if (api != client || probingTranscode) return;
+      if (!manager.isConnected || policy.transcodeSupported) return;
+      if (transcoder.unsupported) return;
+      probingTranscode = true;
+      unawaited(() async {
+        try {
+          final status = await transcoder
+              .refreshStatus()
+              .timeout(const Duration(seconds: 4));
+          if (api != client) return;
+          if (status != null) policy.transcodeSupported = status.available;
+        } catch (_) {
+        } finally {
+          probingTranscode = false;
+        }
+      }());
+    }
+
+    manager.addListener(warmTranscodeProbe);
     _syncFavoriteOrigDownloads();
     // 流代理就绪后：恢复后台保活；先本地秒级改写已有播放列表端口，
     // 再静默刷新播放列表（流代理端口每次启动可能变化）。

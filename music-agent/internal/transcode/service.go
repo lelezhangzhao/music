@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -348,7 +349,9 @@ func (s *Service) runTranscode(track *model.Track, srcPath string, prof Profile,
 	res := s.baseResult(StateFailed)
 	defer func() {
 		s.mu.Lock()
-		delete(s.inflight, dst)
+		if s.inflight[dst] == c {
+			delete(s.inflight, dst)
+		}
 		s.mu.Unlock()
 		c.res = res
 		close(c.done)
@@ -422,6 +425,202 @@ func (s *Service) ffmpegArgs(src, tmp string, _ Profile) []string {
 		args = append(args, "-c:a", "libmp3lame", "-b:a", bitrate, "-ar", "44100", "-ac", "2", "-f", "mp3", tmp)
 	}
 	return args
+}
+
+// LowProfile returns the metadata of the low-bitrate variant produced by this service.
+func (s *Service) LowProfile() Profile {
+	if s == nil {
+		return Profile{Name: ProfileLow, Ext: "mp3", ContentType: "audio/mpeg", BitrateKbps: 128}
+	}
+	return s.profile()
+}
+
+// LookupLow reports whether the low variant of track is already cached on disk,
+// without starting a transcode.
+func (s *Service) LookupLow(track *model.Track) (Result, bool) {
+	if s == nil || !s.enabled || track == nil || !s.NeedsLow(track) {
+		return Result{}, false
+	}
+	dst := s.cachePath(track, s.profile())
+	st, err := os.Stat(dst)
+	if err != nil || st.Size() <= 0 {
+		return Result{}, false
+	}
+	r := s.baseResult(StateReady)
+	r.Path = dst
+	r.Size = st.Size()
+	r.Cached = true
+	return r, true
+}
+
+// LowStream streams the low-bitrate variant of a track while ffmpeg produces it.
+// The same bytes are written to a temp file and promoted to the cache path once
+// ffmpeg finishes successfully, so later plays are served from disk.
+type LowStream struct {
+	svc     *Service
+	cmd     *exec.Cmd
+	stdout  io.ReadCloser
+	tmpPath string
+	dst     string
+	call    *call
+	stderr  *strings.Builder
+
+	mu       sync.Mutex
+	tmp      *os.File
+	total    int64
+	finished bool
+	once     sync.Once
+}
+
+// OpenLowStream starts a streaming transcode for track, returning a reader that
+// yields the low variant's bytes as they are produced. The caller must Close the
+// stream when done; the cache file is only kept when the transcode completed.
+func (s *Service) OpenLowStream(ctx context.Context, track *model.Track, absPath string) (*LowStream, error) {
+	if s == nil || !s.enabled || !s.ffmpegOK {
+		return nil, errors.New("transcode unavailable")
+	}
+	if track == nil || !s.NeedsLow(track) {
+		return nil, errors.New("low variant not needed")
+	}
+	prof := s.profile()
+	dst := s.cachePath(track, prof)
+
+	select {
+	case s.sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	tmpPath := fmt.Sprintf("%s.%d.tmp", dst, time.Now().UnixNano())
+	tmpFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		<-s.sem
+		return nil, err
+	}
+
+	cmd := exec.Command(s.ffmpegPath, s.ffmpegArgs(absPath, "pipe:1", prof)...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		<-s.sem
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return nil, err
+	}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		<-s.sem
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return nil, err
+	}
+
+	c := &call{done: make(chan struct{})}
+	s.mu.Lock()
+	// 覆盖同名 inflight 登记：等待方（如分片缓存下载）等本次转码完成后直接读缓存文件。
+	s.inflight[dst] = c
+	s.mu.Unlock()
+
+	return &LowStream{
+		svc:     s,
+		cmd:     cmd,
+		stdout:  stdout,
+		tmpPath: tmpPath,
+		dst:     dst,
+		call:    c,
+		stderr:  &stderr,
+		tmp:     tmpFile,
+	}, nil
+}
+
+// Read yields transcoded bytes and mirrors them into the cache temp file.
+func (ls *LowStream) Read(p []byte) (int, error) {
+	n, err := ls.stdout.Read(p)
+	if n > 0 {
+		ls.mu.Lock()
+		ls.total += int64(n)
+		tmp := ls.tmp
+		ls.mu.Unlock()
+		if tmp != nil {
+			if _, werr := tmp.Write(p[:n]); werr != nil {
+				// 写缓存失败不影响本次播放，放弃落盘即可。
+				ls.mu.Lock()
+				if ls.tmp == tmp {
+					ls.tmp = nil
+				}
+				ls.mu.Unlock()
+				_ = tmp.Close()
+				_ = os.Remove(ls.tmpPath)
+			}
+		}
+	}
+	if err != nil {
+		ls.finish(err == io.EOF)
+	}
+	return n, err
+}
+
+// Close stops the transcode (if still running) and discards an incomplete cache file.
+func (ls *LowStream) Close() error {
+	if ls == nil {
+		return nil
+	}
+	if ls.cmd != nil && ls.cmd.Process != nil {
+		_ = ls.cmd.Process.Kill()
+	}
+	ls.finish(false)
+	return nil
+}
+
+func (ls *LowStream) finish(success bool) {
+	ls.once.Do(func() {
+		waitErr := ls.cmd.Wait()
+		ls.mu.Lock()
+		tmp := ls.tmp
+		ls.tmp = nil
+		total := ls.total
+		ls.finished = true
+		ls.mu.Unlock()
+		if tmp != nil {
+			_ = tmp.Close()
+		}
+
+		res := ls.svc.baseResult(StateFailed)
+		if success && waitErr == nil && total > 0 {
+			if err := os.Rename(ls.tmpPath, ls.dst); err == nil {
+				now := time.Now()
+				_ = os.Chtimes(ls.dst, now, now)
+				ls.svc.evict(ls.dst)
+				res = ls.svc.baseResult(StateReady)
+				res.Path = ls.dst
+				res.Size = total
+			} else {
+				res.Err = err
+			}
+		} else if waitErr != nil {
+			res.Err = waitErr
+			if msg := strings.TrimSpace(ls.stderr.String()); msg != "" {
+				if len(msg) > 300 {
+					msg = msg[:300]
+				}
+				res.Err = fmt.Errorf("ffmpeg: %v: %s", waitErr, msg)
+			}
+		} else if success && total <= 0 {
+			res.Err = errors.New("ffmpeg produced empty output")
+		}
+		if res.State != StateReady {
+			_ = os.Remove(ls.tmpPath)
+		}
+
+		ls.svc.mu.Lock()
+		if ls.svc.inflight[ls.dst] == ls.call {
+			delete(ls.svc.inflight, ls.dst)
+		}
+		ls.svc.mu.Unlock()
+		ls.call.res = res
+		close(ls.call.done)
+		<-ls.svc.sem
+	})
 }
 
 // evict removes oldest variants (by ModTime) until the cache fits MaxBytes.

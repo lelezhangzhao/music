@@ -100,6 +100,14 @@ class PlayerController extends ChangeNotifier
       cache?.setPlaybackActive(playing);
       if (playing) {
         error = null;
+        final watch = _latencyWatch;
+        if (watch != null) {
+          _latencyWatch = null;
+          debugPrint(
+            '[play-latency] id=$_latencyTrackId step=playing '
+            't=${watch.elapsedMilliseconds}ms',
+          );
+        }
       }
       if (wasPlaying != playing) {
         _schedulePersist();
@@ -191,6 +199,8 @@ class PlayerController extends ChangeNotifier
   bool _interruptedForResume = false;
   bool _focusDucked = false;
   String? _lastStartedTrackId;
+  Stopwatch? _latencyWatch;
+  String? _latencyTrackId;
   String? _queueSource;
   bool _queueSourceTracked = false;
 
@@ -539,6 +549,15 @@ class PlayerController extends ChangeNotifier
     if (track == null) return;
     _nextPrefetch.cancel(clear: false);
     final seq = ++_playSequence;
+    final hadSource = _sourceReady;
+    final latency = Stopwatch()..start();
+    void mark(String step, [String detail = '']) {
+      debugPrint(
+        '[play-latency] id=${track.id} step=$step '
+        't=${latency.elapsedMilliseconds}ms${detail.isEmpty ? '' : ' $detail'}',
+      );
+    }
+    mark('begin');
     if (startAt == Duration.zero || track.id != _lastStartedTrackId) {
       _stallRecoverCount = 0;
     }
@@ -564,14 +583,19 @@ class PlayerController extends ChangeNotifier
     try {
       await proxyReady.timeout(_tunnelTimeout);
       if (_disposed || seq != _playSequence) return;
-
-      final tunnel = await connection.ensureTunnel().timeout(_tunnelTimeout);
-      if (_disposed || seq != _playSequence) return;
-      if (tunnel == null) {
-        throw Exception(connection.error ?? '本地代理未连接');
-      }
+      mark('proxy_ready');
 
       final policy = this.policy;
+      final cache = this.cache;
+      // 建链与本地缓存索引加载并行：已缓存的曲目直接由本地代理提供，
+      // 不必等待隧道；未缓存的曲目也尽早开始建链。
+      final tunnelFuture = connection.ensureTunnel();
+      if (cache != null) {
+        try {
+          await cache.ensureInitialized().timeout(const Duration(seconds: 2));
+        } catch (_) {}
+        if (_disposed || seq != _playSequence) return;
+      }
       // 曲目边界升档：原文件已有完整缓存且未强制省流时，直接请求本地 orig；
       // 不在当前曲播放中切源，保证切换无间隙。
       final origCached =
@@ -580,11 +604,26 @@ class PlayerController extends ChangeNotifier
       final favorite = cache?.isFavoriteTrack(track.id) ?? false;
       final lowCached =
           cache?.hasVariant(track.id, cacheVariantLow128) ?? false;
+      // 本地已有任一完整变体即可直接命中缓存，无需等待隧道建链。
+      final servedLocally = origCached || lowCached;
+      if (servedLocally) {
+        mark('local_cache', 'orig=$origCached low=$lowCached');
+      } else {
+        final tunnel = await tunnelFuture.timeout(_tunnelTimeout);
+        if (_disposed || seq != _playSequence) return;
+        if (tunnel == null) {
+          throw Exception(connection.error ?? '本地代理未连接');
+        }
+        mark('tunnel_ready');
+      }
+
       if (policy != null &&
           !useOrig &&
           policy.shouldRequestLow(track, favorite: favorite)) {
         final transcoder = transcode;
-        if (!policy.transcodeSupported && transcoder != null) {
+        if (!policy.transcodeSupported &&
+            transcoder != null &&
+            !transcoder.unsupported) {
           // 首次中继/强制省流播放：先探测 Agent 是否支持转码。
           try {
             final status = await transcoder
@@ -593,30 +632,17 @@ class PlayerController extends ChangeNotifier
             if (status != null) policy.transcodeSupported = status.available;
           } catch (_) {}
           if (_disposed || seq != _playSequence) return;
+          mark('transcode_probe', 'supported=${policy.transcodeSupported}');
         }
-        if (policy.transcodeSupported && transcoder != null && !lowCached) {
-          // 起播前等待 low 变体就绪（Agent 端超时后回退原文件）；
-          // 本地已有 low 缓存时直接命中缓存，无需等待转码准备。
-          try {
-            final result = await transcoder
-                .prepare(
-                  track,
-                  wait: true,
-                  timeout: const Duration(seconds: 8),
-                )
-                .timeout(const Duration(seconds: 9));
-            if (result.state == TranscodePrepareResult.stateUnsupported) {
-              policy.markTranscodeUnsupported();
-            }
-          } catch (_) {}
-          if (_disposed || seq != _playSequence) return;
-        }
+        // 不再等待整首转码：Agent 在 /stream 上边转码边传输（low 变体），
+        // 已缓存变体则直接命中本地文件。
       }
 
       await _ensureAudioContext();
       if (_disposed || seq != _playSequence) return;
       await _focus.setActive(true);
       if (_disposed || seq != _playSequence) return;
+      mark('audio_ready');
 
       final url = proxy.streamUrl(
         track.id,
@@ -624,8 +650,13 @@ class PlayerController extends ChangeNotifier
             ?.qualityFor(track, origCached: useOrig, favorite: favorite)
             .wireName,
       );
-      await _player.stop();
-      if (_disposed || seq != _playSequence) return;
+      if (hadSource) {
+        await _player.stop();
+        if (_disposed || seq != _playSequence) return;
+      }
+      mark('play_start');
+      _latencyTrackId = track.id;
+      _latencyWatch = latency;
       await _player
           .play(
             UrlSource(url),
@@ -640,6 +671,7 @@ class PlayerController extends ChangeNotifier
       _recoveryStartPositionMs = position.inMilliseconds;
       cache?.setPlaybackActive(true);
       notifyListeners();
+      mark('play_done');
       unawaited(_fader.fadeIn(target: volume));
       // 记录播放次数/时间，并在后台把这首歌缓存到本机（下次直接本地播放）
       cache?.recordPlayback(track, connection.ensureTunnel, policy: policy);
@@ -648,6 +680,7 @@ class PlayerController extends ChangeNotifier
     } catch (e) {
       if (_disposed || seq != _playSequence) return;
       _nextPrefetch.cancel();
+      _latencyWatch = null;
       // 超时后底层可能仍在准备并迟到起播，主动停止一次避免“幽灵播放”。
       unawaited(_player.stop().catchError((Object _) {}));
       unawaited(_focus.setActive(false));
@@ -657,6 +690,7 @@ class PlayerController extends ChangeNotifier
       _sourceReady = false;
       _fader.reset(0);
       error = '播放失败：${_describeError(e)}';
+      mark('failed', _describeError(e));
       notifyListeners();
     }
   }
