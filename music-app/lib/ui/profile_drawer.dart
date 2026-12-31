@@ -6,6 +6,7 @@ import '../services/app_controller.dart';
 import '../services/connection_manager.dart';
 import '../services/p2p_connection.dart';
 import '../services/p2p_diagnostics.dart';
+import '../services/tiangong_controller.dart';
 import 'cache_sheet.dart';
 import 'theme.dart';
 
@@ -16,6 +17,7 @@ enum ProfileAction {
   favorites,
   cache,
   diagnostics,
+  tiangong,
   update,
   logout,
 }
@@ -249,6 +251,16 @@ class _ProfileDrawerBody extends StatelessWidget {
                         subtitle: _connectionSummary(connection),
                         onTap: () => onAction(ProfileAction.diagnostics),
                       ),
+                      if (username == tiangongOwnerUsername) ...[
+                        _rowDivider(),
+                        _ActionRow(
+                          icon: Icons.architecture_rounded,
+                          iconColor: AppColors.accent2,
+                          title: '天工坊',
+                          subtitle: '在 App 里直接提需求改功能',
+                          onTap: () => onAction(ProfileAction.tiangong),
+                        ),
+                      ],
                       if (update?.supported == true) ...[
                         _rowDivider(),
                         _ActionRow(

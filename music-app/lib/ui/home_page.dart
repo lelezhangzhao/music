@@ -24,6 +24,7 @@ import 'profile_drawer.dart';
 import 'route_observer.dart';
 import 'tag_editor_sheet.dart';
 import 'theme.dart';
+import 'tiangong_page.dart';
 import 'update_sheet.dart';
 
 class HomePage extends StatefulWidget {
@@ -672,6 +673,19 @@ class _HomePageState extends State<HomePage>
     );
   }
 
+  Future<void> _openTiangong() async {
+    final api = widget.controller.api;
+    if (api == null) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => TiangongPage(
+          api: api,
+          username: widget.controller.username,
+        ),
+      ),
+    );
+  }
+
   void _toggleProfileDrawer() {
     FocusManager.instance.primaryFocus?.unfocus();
     final state = _profileScaffoldKey.currentState;
@@ -700,6 +714,9 @@ class _HomePageState extends State<HomePage>
         break;
       case ProfileAction.diagnostics:
         unawaited(_openDiagnosticsSheet());
+        break;
+      case ProfileAction.tiangong:
+        unawaited(_openTiangong());
         break;
       case ProfileAction.update:
         unawaited(_openUpdateSheet());

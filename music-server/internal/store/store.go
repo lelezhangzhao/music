@@ -183,7 +183,29 @@ CREATE TABLE IF NOT EXISTS user_favorites (
 	track_json TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (user_id, agent_id, track_id)
-);`
+);
+CREATE TABLE IF NOT EXISTS dev_tasks (
+	id TEXT PRIMARY KEY,
+	user TEXT NOT NULL,
+	status TEXT NOT NULL DEFAULT 'queued',
+	messages TEXT NOT NULL DEFAULT '[]',
+	image TEXT,
+	question TEXT,
+	answer TEXT,
+	question_ids TEXT NOT NULL DEFAULT '[]',
+	lease_hash TEXT NOT NULL DEFAULT '',
+	expires INTEGER NOT NULL DEFAULT 0,
+	queued_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS dev_builds (
+	id TEXT PRIMARY KEY,
+	task_id TEXT NOT NULL,
+	sha256 TEXT NOT NULL,
+	size INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_dev_tasks_user ON dev_tasks(user, queued_at);
+CREATE INDEX IF NOT EXISTS idx_dev_builds_task ON dev_builds(task_id, created_at);`
 
 const indexes = `
 CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(agent_id, title);

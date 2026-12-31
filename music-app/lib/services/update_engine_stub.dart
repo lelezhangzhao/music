@@ -34,6 +34,7 @@ class _UnsupportedUpdateEngine implements UpdateEngine {
     required String expectedSha256,
     required Future<String> Function(String path) sha256Of,
     required void Function(int received, int total) onProgress,
+    Map<String, String>? headers,
   }) async =>
       _unsupported();
 

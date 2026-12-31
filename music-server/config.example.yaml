@@ -24,3 +24,9 @@ turn:
   # 与 /etc/turnserver.conf 中的 static-auth-secret 保持一致
   shared_secret: "请替换为与 coturn static-auth-secret 一致的随机字符串"
   credential_ttl_sec: 3600
+
+# 天工坊（可选；仅 owner 可用，未配置 worker_token 时关闭）
+# tiangong:
+#   owner_username: "lelezhangzhao"
+#   worker_token: "local-dev-worker-token"
+#   apk_dir: "./data/tiangong-apks"

@@ -25,3 +25,11 @@ turn:
   # 必须与 /etc/turnserver.conf 中 static-auth-secret 完全一致
   shared_secret: "请替换为与 coturn static-auth-secret 一致的随机串"
   credential_ttl_sec: 3600
+
+# 天工坊：仅 owner 账号可在 App 内提交需求，本机 worker 领取任务并上传试包
+# 不配置或 worker_token 为空时该功能整体关闭（/api/v1/dev/* 返回 403）。
+# tiangong:
+#   owner_username: "lelezhangzhao"
+#   worker_token: "请替换为与本机 worker 一致的随机 token"
+#   # 试包存放目录；默认与数据库同级的 tiangong-apks
+#   apk_dir: "/var/lib/music-server/tiangong-apks"

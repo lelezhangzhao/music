@@ -16,6 +16,7 @@ abstract class UpdateEngine {
     required String expectedSha256,
     required Future<String> Function(String path) sha256Of,
     required void Function(int received, int total) onProgress,
+    Map<String, String>? headers,
   });
 
   /// 在后台 isolate 中把 [patchPath] 应用到 [oldPath]，输出到 [outputPath]，返回输出字节数。

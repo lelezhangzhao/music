@@ -70,6 +70,7 @@ class _IoUpdateEngine implements UpdateEngine {
     required String expectedSha256,
     required Future<String> Function(String path) sha256Of,
     required void Function(int received, int total) onProgress,
+    Map<String, String>? headers,
   }) async {
     if (expectedSize <= 0) {
       throw AppUpdateException('安装包大小异常');
@@ -87,6 +88,7 @@ class _IoUpdateEngine implements UpdateEngine {
           partPath: partPath,
           expectedSize: expectedSize,
           onProgress: onProgress,
+          headers: headers,
         );
         final length = await File(partPath).length();
         if (length != expectedSize) {
@@ -120,6 +122,7 @@ class _IoUpdateEngine implements UpdateEngine {
     required String partPath,
     required int expectedSize,
     required void Function(int received, int total) onProgress,
+    Map<String, String>? headers,
   }) async {
     final part = File(partPath);
     var existing = await part.exists() ? await part.length() : 0;
@@ -140,6 +143,7 @@ class _IoUpdateEngine implements UpdateEngine {
       final request = await client.getUrl(Uri.parse(url));
       request.followRedirects = true;
       request.maxRedirects = 5;
+      headers?.forEach((key, value) => request.headers.set(key, value));
       if (existing > 0) {
         request.headers.set(HttpHeaders.rangeHeader, 'bytes=$existing-');
       }
