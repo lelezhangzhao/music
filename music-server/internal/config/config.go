@@ -26,18 +26,25 @@ type TURNConfig struct {
 	CredentialTTLSec int    `yaml:"credential_ttl_sec"`
 }
 
+type TiangongConfig struct {
+	OwnerUsername string `yaml:"owner_username"`
+	WorkerToken   string `yaml:"worker_token"`
+	APKDir        string `yaml:"apk_dir"`
+}
+
 type Config struct {
-	Listen        string        `yaml:"listen"`
-	TLSCert       string        `yaml:"tls_cert"`
-	TLSKey        string        `yaml:"tls_key"`
-	JWTSecret     string        `yaml:"jwt_secret"`
-	DBPath        string        `yaml:"db_path"`
-	AppReleaseDir string        `yaml:"app_release_dir"`
-	TokenTTLSec   int           `yaml:"token_ttl_sec"`
-	SessionTTLSec int           `yaml:"session_ttl_sec"`
-	Agents        []AgentConfig `yaml:"agents"`
-	Users         []UserConfig  `yaml:"users"`
-	TURN          TURNConfig    `yaml:"turn"`
+	Listen        string         `yaml:"listen"`
+	TLSCert       string         `yaml:"tls_cert"`
+	TLSKey        string         `yaml:"tls_key"`
+	JWTSecret     string         `yaml:"jwt_secret"`
+	DBPath        string         `yaml:"db_path"`
+	AppReleaseDir string         `yaml:"app_release_dir"`
+	TokenTTLSec   int            `yaml:"token_ttl_sec"`
+	SessionTTLSec int            `yaml:"session_ttl_sec"`
+	Agents        []AgentConfig  `yaml:"agents"`
+	Users         []UserConfig   `yaml:"users"`
+	TURN          TURNConfig     `yaml:"turn"`
+	Tiangong      TiangongConfig `yaml:"tiangong"`
 }
 
 func Load(path string) (*Config, error) {

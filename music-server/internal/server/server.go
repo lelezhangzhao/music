@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -29,6 +30,7 @@ type Server struct {
 	agentIDByToken map[string]string
 	upgrader       websocket.Upgrader
 	loginLimiter   *loginLimiter
+	devSeen        atomic.Int64
 }
 
 func New(cfg *config.Config, st *store.Store, hub *signal.Hub) *Server {
@@ -77,6 +79,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/agent/config", s.agentAuth(s.handleAgentConfig))
 	mux.HandleFunc("POST /api/v1/agent/heartbeat", s.agentAuth(s.handleAgentHeartbeat))
 	mux.HandleFunc("POST /api/v1/agent/library/sync", s.agentAuth(s.handleAgentSync))
+
+	// 天工坊：App 内提交需求，本机 worker 领取任务并上传试包（仅 owner 可用）
+	mux.HandleFunc("GET /api/v1/dev/tasks", s.devOwner(s.handleDevTasks))
+	mux.HandleFunc("POST /api/v1/dev/tasks", s.devOwner(s.handleDevCreate))
+	mux.HandleFunc("POST /api/v1/dev/tasks/{taskId}/reply", s.devOwner(s.handleDevReply))
+	mux.HandleFunc("POST /api/v1/dev/tasks/{taskId}/cancel", s.devOwner(s.handleDevCancel))
+	mux.HandleFunc("POST /api/v1/dev/tasks/{taskId}/approve", s.devOwner(s.handleDevApprove))
+	mux.HandleFunc("POST /api/v1/dev/tasks/{taskId}/continue", s.devOwner(s.handleDevContinue))
+	mux.HandleFunc("GET /api/v1/dev/builds/{buildId}/download", s.devOwner(s.handleDevDownload))
+	mux.HandleFunc("POST /api/v1/dev/worker/claim", s.devWorker(s.handleDevClaim))
+	mux.HandleFunc("POST /api/v1/dev/worker/{taskId}/event", s.devWorker(s.handleDevEvent))
+	mux.HandleFunc("POST /api/v1/dev/worker/{taskId}/apk", s.devWorker(s.handleDevApk))
 
 	mux.HandleFunc("GET /ws/signal", s.handleSignalWS)
 	return withCORS(mux)

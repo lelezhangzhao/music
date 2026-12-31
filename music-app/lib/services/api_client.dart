@@ -4,7 +4,9 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../models/app_release.dart';
+import '../models/dev_task.dart';
 import '../models/models.dart';
+import 'update_engine.dart';
 
 class ApiException implements Exception {
   ApiException(this.status, this.code, this.message);
@@ -55,7 +57,28 @@ abstract class FavoritesRemote {
   });
 }
 
-class ApiClient implements FavoritesRemote {
+/// 天工坊服务端读写接口；[ApiClient] 为生产实现，单测可注入假实现。
+abstract class TiangongRemote {
+  Future<DevTasksState> devTasks();
+  Future<DevTask> devCreate(String text);
+  Future<DevTask> devReply(
+    String taskId,
+    String questionId,
+    String text, {
+    bool? allow,
+  });
+  Future<DevTask> devCancel(String taskId);
+  Future<DevTask> devContinue(String taskId, String text);
+  Future<DevTask> devApprove(String taskId);
+  Future<void> devDownloadBuild({
+    required DevBuild build,
+    required String targetPath,
+    required Future<String> Function(String path) sha256Of,
+    required void Function(int received, int total) onProgress,
+  });
+}
+
+class ApiClient implements FavoritesRemote, TiangongRemote {
   ApiClient(String baseUrl) : _baseUrl = _normalize(baseUrl);
 
   final String _baseUrl;
@@ -415,6 +438,108 @@ class ApiClient implements FavoritesRemote {
           query: parsed.hasQuery ? parsed.query : null,
         )
         .toString();
+  }
+
+  @override
+  Future<DevTasksState> devTasks() async {
+    final resp = await _http
+        .get(_uri('/api/v1/dev/tasks'), headers: _headers())
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) _throwHttp(resp);
+    return DevTasksState.fromJson(await _decodeMap(resp));
+  }
+
+  @override
+  Future<DevTask> devCreate(String text) async {
+    final resp = await _http
+        .post(
+          _uri('/api/v1/dev/tasks'),
+          headers: _headers(json: true),
+          body: jsonEncode({'text': text}),
+        )
+        .timeout(const Duration(seconds: 30));
+    if (resp.statusCode != 200) _throwHttp(resp);
+    return DevTask.fromJson(await _decodeMap(resp));
+  }
+
+  @override
+  Future<DevTask> devReply(
+    String taskId,
+    String questionId,
+    String text, {
+    bool? allow,
+  }) async {
+    final resp = await _http
+        .post(
+          _uri('/api/v1/dev/tasks/${Uri.encodeComponent(taskId)}/reply'),
+          headers: _headers(json: true),
+          body: jsonEncode({
+            'question_id': questionId,
+            'text': text,
+            if (allow != null) 'allow': allow,
+          }),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) _throwHttp(resp);
+    return DevTask.fromJson(await _decodeMap(resp));
+  }
+
+  @override
+  Future<DevTask> devCancel(String taskId) =>
+      _devTaskAction(taskId, 'cancel');
+
+  @override
+  Future<DevTask> devApprove(String taskId) =>
+      _devTaskAction(taskId, 'approve');
+
+  Future<DevTask> _devTaskAction(String taskId, String action) async {
+    final resp = await _http
+        .post(
+          _uri('/api/v1/dev/tasks/${Uri.encodeComponent(taskId)}/$action'),
+          headers: _headers(),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) _throwHttp(resp);
+    return DevTask.fromJson(await _decodeMap(resp));
+  }
+
+  @override
+  Future<DevTask> devContinue(String taskId, String text) async {
+    final resp = await _http
+        .post(
+          _uri('/api/v1/dev/tasks/${Uri.encodeComponent(taskId)}/continue'),
+          headers: _headers(json: true),
+          body: jsonEncode({'text': text}),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) _throwHttp(resp);
+    return DevTask.fromJson(await _decodeMap(resp));
+  }
+
+  /// 下载试包到 [targetPath]，校验大小与 SHA-256（失败自动重试一次）。
+  @override
+  Future<void> devDownloadBuild({
+    required DevBuild build,
+    required String targetPath,
+    required Future<String> Function(String path) sha256Of,
+    required void Function(int received, int total) onProgress,
+  }) async {
+    final engine = createUpdateEngine();
+    final url = _uri(
+      '/api/v1/dev/builds/${Uri.encodeComponent(build.id)}/download',
+    ).toString();
+    final tokenValue = token ?? '';
+    await engine.download(
+      url: url,
+      targetPath: targetPath,
+      expectedSize: build.size > 0 ? build.size : 1,
+      expectedSha256: build.sha256,
+      sha256Of: sha256Of,
+      onProgress: onProgress,
+      headers: {
+        if (tokenValue.isNotEmpty) 'Authorization': 'Bearer $tokenValue',
+      },
+    );
   }
 
   void close() {
